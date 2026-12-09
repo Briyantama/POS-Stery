@@ -2,6 +2,7 @@ package commands_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -32,9 +33,21 @@ func (s *stubInventory) RestoreStock(_ context.Context, _, _, _ string, _ int64,
 
 type stubSaleRepo struct {
 	createErr error
+	tax       domain.TaxSettings
+	taxErr    error
+	saved     *domain.Sale
+	receipt   *domain.Receipt
 }
 
-func (s *stubSaleRepo) Create(_ context.Context, _ *domain.Sale, _ []domain.SaleItem, _ *domain.Receipt) error {
+func (s *stubSaleRepo) TaxSettings(_ context.Context, _ uuid.UUID) (domain.TaxSettings, error) {
+	if s.tax.Mode == "" {
+		return domain.TaxSettings{Mode: domain.TaxOff}, s.taxErr
+	}
+	return s.tax, s.taxErr
+}
+
+func (s *stubSaleRepo) Create(_ context.Context, sale *domain.Sale, _ []domain.SaleItem, r *domain.Receipt) error {
+	s.saved, s.receipt = sale, r
 	return s.createErr
 }
 
@@ -212,5 +225,57 @@ func TestCreateSaleHandler_InvalidDiscounts(t *testing.T) {
 		if inv.deductCalls != 0 {
 			t.Errorf("%s: stock must not be touched", name)
 		}
+	}
+}
+
+// PPN per tenant: OFF keeps today's totals, EXCLUSIVE adds PPN on the discounted subtotal, INCLUSIVE
+// keeps the total and extracts PPN; the receipt snapshot carries the mode, rate and amount.
+func TestCreateSaleHandler_PPN(t *testing.T) {
+	tests := []struct {
+		name               string
+		tax                domain.TaxSettings
+		wantTax, wantTotal float64
+	}{
+		{"off", domain.TaxSettings{Mode: domain.TaxOff}, 0, 18},
+		{"exclusive", domain.TaxSettings{Mode: domain.TaxExclusive, RatePercent: 11}, 1.98, 19.98},
+		{"inclusive", domain.TaxSettings{Mode: domain.TaxInclusive, RatePercent: 11}, 1.78, 18},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := validCmd() // 2 x 10.00
+			cmd.DiscountAmount = 2
+			repo := &stubSaleRepo{tax: tc.tax}
+			res, err := newHandler(&stubInventory{}, repo, &stubPublisher{}).Handle(context.Background(), cmd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := res.Sale
+			if s.Subtotal != 20 || s.TaxAmount != tc.wantTax || s.Total != tc.wantTotal || s.TaxMode != tc.tax.Mode || s.TaxRatePercent != tc.tax.RatePercent {
+				t.Fatalf("sale = subtotal %v tax %v (%s %v%%) total %v; want tax %v total %v", s.Subtotal, s.TaxAmount, s.TaxMode, s.TaxRatePercent, s.Total, tc.wantTax, tc.wantTotal)
+			}
+			if repo.saved != s {
+				t.Fatal("persisted sale differs from the returned one")
+			}
+			var snap struct {
+				TaxMode        string  `json:"tax_mode"`
+				TaxRatePercent float64 `json:"tax_rate_percent"`
+				TaxAmount      float64 `json:"tax_amount"`
+				Total          float64 `json:"total"`
+			}
+			if err := json.Unmarshal(res.Receipt.Snapshot, &snap); err != nil {
+				t.Fatal(err)
+			}
+			if snap.TaxMode != string(tc.tax.Mode) || snap.TaxRatePercent != tc.tax.RatePercent || snap.TaxAmount != tc.wantTax || snap.Total != tc.wantTotal {
+				t.Fatalf("receipt snapshot = %+v", snap)
+			}
+		})
+	}
+}
+
+func TestCreateSaleHandler_TaxSettingsErrorStopsBeforeStock(t *testing.T) {
+	inv := &stubInventory{}
+	_, err := newHandler(inv, &stubSaleRepo{taxErr: errors.New("db down")}, &stubPublisher{}).Handle(context.Background(), validCmd())
+	if err == nil || inv.deductCalls != 0 {
+		t.Fatalf("err = %v, deduct calls = %d; want error and no stock change", err, inv.deductCalls)
 	}
 }

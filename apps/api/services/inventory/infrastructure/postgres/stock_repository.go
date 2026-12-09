@@ -39,7 +39,10 @@ func (r *StockRepository) AddItem(ctx context.Context, item *domain.StockItem) e
 			}
 			return fmt.Errorf("insert stock item: %w", err)
 		}
-		return nil
+		if item.Quantity == 0 {
+			return nil
+		}
+		return insertMovement(ctx, tx, item.TenantID, item.StoreID, item.ProductID, item.Quantity, domain.ReasonAdjustment, "")
 	})
 }
 
@@ -50,8 +53,8 @@ func (r *StockRepository) UpdateStock(
 	ctx context.Context,
 	tenantID, storeID, productID uuid.UUID,
 	delta int64,
-	_ string,
-	_ string,
+	reason string,
+	refID string,
 ) (*domain.StockItem, error) {
 	var result *domain.StockItem
 
@@ -86,10 +89,21 @@ func (r *StockRepository) UpdateStock(
 			return fmt.Errorf("update stock: %w", err)
 		}
 		result = item
-		return nil
+		return insertMovement(ctx, tx, tenantID, storeID, productID, delta, domain.StockUpdateReason(reason), refID)
 	})
 
 	return result, err
+}
+
+// insertMovement appends a ledger row inside the stock change's transaction.
+func insertMovement(ctx context.Context, tx pgx.Tx, tenantID, storeID, productID uuid.UUID, delta int64, reason domain.StockUpdateReason, refID string) error {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO inventory.stock_movements (tenant_id, store_id, product_id, delta, reason, ref_id)
+		VALUES ($1, $2, $3, $4, $5, $6)
+	`, tenantID, storeID, productID, delta, string(reason), refID); err != nil {
+		return fmt.Errorf("insert stock movement: %w", err)
+	}
+	return nil
 }
 
 // GetItem retrieves a single stock item. Returns ErrNotFound if absent.

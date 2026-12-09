@@ -15,6 +15,9 @@ type SaleRepository interface {
 	// FindByID retrieves a sale plus its items and receipt.
 	FindByID(ctx context.Context, tenantID, storeID, saleID uuid.UUID) (*Sale, []SaleItem, *Receipt, error)
 
+	// TaxSettings returns the tenant's PPN setting; a tenant without one is TaxOff.
+	TaxSettings(ctx context.Context, tenantID uuid.UUID) (TaxSettings, error)
+
 	// GetReport returns aggregated revenue metrics for the given tenant/store/date.
 	GetReport(ctx context.Context, tenantID, storeID *uuid.UUID, date string) (*SalesReport, error)
 }
