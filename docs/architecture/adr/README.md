@@ -6,8 +6,9 @@ ADR files live in [../../adr/](../../adr/0001-single-module-go-api-on-sela-stack
 |---|---|---|---|
 | [0001](../../adr/0001-single-module-go-api-on-sela-stack.md) | Single-module Go API on the SELA stack | 2026-11-08 | Eight Go processes (chi gateway + six gRPC services, `go.work`) collapse into one module `apps/api` on stdlib ServeMux, goose, `log/slog`, shared `stery-kit`. Supersedes [grpc-transport-security.md](../../security/grpc-transport-security.md) |
 | [0002](../../adr/0002-dragonfly-streams-replace-nats-jetstream.md) | Dragonfly streams replace NATS JetStream | 2026-11-08 | Events go to Dragonfly stream `pos:events` after commit; NATS `POS_EVENTS` removed |
+| [0003](../../adr/0003-transactional-outbox-to-dragonfly-stream.md) | Transactional outbox in front of the Dragonfly stream | 2026-12-09 | `sales.outbox` row written in the sale transaction, `SKIP LOCKED` relay publishes to `pos:events`, consumers dedupe on `event_id` via `processed_events` |
 
-Both are `Accepted` in their own headers.
+0001 and 0002 are `Accepted` in their own headers; 0003 is `Proposed`.
 
 ## When to write one
 

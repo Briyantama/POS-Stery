@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -37,10 +38,10 @@ func (r *SaleRepository) Create(ctx context.Context, sale *domain.Sale, items []
 		_, err := tx.Exec(ctx,
 			`INSERT INTO sales.sales
 				(id, tenant_id, store_id, cashier_id, customer_id,
-				 subtotal, discount_amount, total, status, notes, completed_at, created_at)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+				 subtotal, discount_amount, tax_mode, tax_rate_percent, tax_amount, total, status, notes, completed_at, created_at)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
 			sale.ID, sale.TenantID, sale.StoreID, sale.CashierID, customerID,
-			sale.Subtotal, sale.DiscountAmount, sale.Total, sale.Status, sale.Notes,
+			sale.Subtotal, sale.DiscountAmount, string(sale.TaxMode), sale.TaxRatePercent, sale.TaxAmount, sale.Total, sale.Status, sale.Notes,
 			sale.CompletedAt, time.Now().UTC(),
 		)
 		if err != nil {
@@ -88,7 +89,7 @@ func (r *SaleRepository) FindByID(ctx context.Context, tenantID, storeID, saleID
 		// Fetch sale
 		row := tx.QueryRow(ctx,
 			`SELECT id, tenant_id, store_id, cashier_id, customer_id,
-			        subtotal, discount_amount, total, status, notes, completed_at
+			        subtotal, discount_amount, tax_mode, tax_rate_percent, tax_amount, total, status, notes, completed_at
 			 FROM sales.sales
 			 WHERE id = $1 AND tenant_id = $2`,
 			saleID, tenantID,
@@ -96,9 +97,10 @@ func (r *SaleRepository) FindByID(ctx context.Context, tenantID, storeID, saleID
 
 		s := &domain.Sale{}
 		var custID *uuid.UUID
+		var taxMode string
 		if err := row.Scan(
 			&s.ID, &s.TenantID, &s.StoreID, &s.CashierID, &custID,
-			&s.Subtotal, &s.DiscountAmount, &s.Total, &s.Status, &s.Notes, &s.CompletedAt,
+			&s.Subtotal, &s.DiscountAmount, &taxMode, &s.TaxRatePercent, &s.TaxAmount, &s.Total, &s.Status, &s.Notes, &s.CompletedAt,
 		); err != nil {
 			if err == pgx.ErrNoRows {
 				return fmt.Errorf("%w: sale %s", domain.ErrNotFound, saleID)
@@ -106,6 +108,7 @@ func (r *SaleRepository) FindByID(ctx context.Context, tenantID, storeID, saleID
 			return fmt.Errorf("scan sale: %w", err)
 		}
 		s.CustomerID = custID
+		s.TaxMode = domain.TaxMode(taxMode)
 		sale = s
 
 		// Fetch line items
@@ -157,6 +160,30 @@ func (r *SaleRepository) FindByID(ctx context.Context, tenantID, storeID, saleID
 	}
 
 	return sale, items, receipt, nil
+}
+
+// TaxSettings returns the tenant's PPN setting; a tenant without a row gets TaxOff, so existing
+// tenants keep today's totals.
+func (r *SaleRepository) TaxSettings(ctx context.Context, tenantID uuid.UUID) (domain.TaxSettings, error) {
+	s := domain.TaxSettings{Mode: domain.TaxOff}
+	err := pgtenant.WithTenantTx(ctx, r.pool, tenantID.String(), "", func(tx pgx.Tx) error {
+		var mode string
+		err := tx.QueryRow(ctx,
+			`SELECT tax_mode, tax_rate_percent FROM sales.tenant_settings WHERE tenant_id = $1`,
+			tenantID).Scan(&mode, &s.RatePercent)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("load tax settings: %w", err)
+		}
+		s.Mode = domain.TaxMode(mode)
+		return nil
+	})
+	if err != nil {
+		return domain.TaxSettings{}, err
+	}
+	return s, nil
 }
 
 // GetReport returns aggregated daily revenue for the given tenant/store/date.

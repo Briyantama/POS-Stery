@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/Briyantama/stery-kit/go/authn"
 	"github.com/Briyantama/stery-kit/go/httpx"
@@ -31,17 +32,24 @@ type getter interface {
 	FindByID(ctx context.Context, tenantID, id uuid.UUID) (*domain.Product, error)
 }
 
-// HTTPHandler serves /api/v1/products.
-type HTTPHandler struct {
-	create   creator
-	update   updater
-	search   searcher
-	get      getter
-	verifier authn.Verifier
+type categoryService interface {
+	Create(ctx context.Context, tenantID uuid.UUID, name string) (*domain.Category, error)
+	Rename(ctx context.Context, tenantID, id uuid.UUID, name string) (*domain.Category, error)
+	List(ctx context.Context, tenantID uuid.UUID, limit, offset int) ([]*domain.Category, int, error)
 }
 
-func NewHTTPHandler(c creator, u updater, s searcher, g getter, v authn.Verifier) *HTTPHandler {
-	return &HTTPHandler{create: c, update: u, search: s, get: g, verifier: v}
+// HTTPHandler serves /api/v1/products and /api/v1/categories.
+type HTTPHandler struct {
+	create     creator
+	update     updater
+	search     searcher
+	get        getter
+	categories categoryService
+	verifier   authn.Verifier
+}
+
+func NewHTTPHandler(c creator, u updater, s searcher, g getter, cat categoryService, v authn.Verifier) *HTTPHandler {
+	return &HTTPHandler{create: c, update: u, search: s, get: g, categories: cat, verifier: v}
 }
 
 func (h *HTTPHandler) Register(mux *http.ServeMux) {
@@ -52,6 +60,9 @@ func (h *HTTPHandler) Register(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/products/{id}", auth(read(http.HandlerFunc(h.getOne))))
 	mux.Handle("POST /api/v1/products", auth(write(http.HandlerFunc(h.createProduct))))
 	mux.Handle("PUT /api/v1/products/{id}", auth(write(http.HandlerFunc(h.updateProduct))))
+	mux.Handle("GET /api/v1/categories", auth(read(http.HandlerFunc(h.listCategories))))
+	mux.Handle("POST /api/v1/categories", auth(write(http.HandlerFunc(h.createCategory))))
+	mux.Handle("PUT /api/v1/categories/{id}", auth(write(http.HandlerFunc(h.renameCategory))))
 }
 
 type productJSON struct {
@@ -221,4 +232,92 @@ func (h *HTTPHandler) updateProduct(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteSuccess(w, http.StatusOK, toJSON(p))
+}
+
+type categoryJSON struct {
+	ID        uuid.UUID `json:"id"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func toCategoryJSON(c *domain.Category) categoryJSON {
+	return categoryJSON{c.ID, c.Name, c.CreatedAt}
+}
+
+func (h *HTTPHandler) listCategories(w http.ResponseWriter, r *http.Request) {
+	tid, ok := tenant(w, r)
+	if !ok {
+		return
+	}
+	page, per, err := httpx.PageParams(r, 20, 100)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	list, total, err := h.categories.List(r.Context(), tid, per, (page-1)*per)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	items := make([]categoryJSON, 0, len(list))
+	for _, c := range list {
+		items = append(items, toCategoryJSON(c))
+	}
+	httpx.WriteSuccess(w, http.StatusOK, map[string]any{"items": items, "page": page, "per_page": per, "total": total})
+}
+
+func (h *HTTPHandler) createCategory(w http.ResponseWriter, r *http.Request) {
+	tid, ok := tenant(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if !httpx.DecodeJSON(w, r, &body, maxBody) {
+		return
+	}
+	c, err := h.categories.Create(r.Context(), tid, body.Name)
+	if errors.Is(err, domain.ErrInvalidArgument) {
+		httpx.WriteError(w, http.StatusUnprocessableEntity, "invalid category name")
+		return
+	}
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	w.Header().Set("Location", "/api/v1/categories/"+c.ID.String())
+	httpx.WriteSuccess(w, http.StatusCreated, toCategoryJSON(c))
+}
+
+func (h *HTTPHandler) renameCategory(w http.ResponseWriter, r *http.Request) {
+	tid, ok := tenant(w, r)
+	if !ok {
+		return
+	}
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusNotFound, "category not found")
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if !httpx.DecodeJSON(w, r, &body, maxBody) {
+		return
+	}
+	c, err := h.categories.Rename(r.Context(), tid, id, body.Name)
+	if errors.Is(err, domain.ErrNotFound) {
+		httpx.WriteError(w, http.StatusNotFound, "category not found")
+		return
+	}
+	if errors.Is(err, domain.ErrInvalidArgument) {
+		httpx.WriteError(w, http.StatusUnprocessableEntity, "invalid category name")
+		return
+	}
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	httpx.WriteSuccess(w, http.StatusOK, toCategoryJSON(c))
 }

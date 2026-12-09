@@ -131,7 +131,11 @@ func (h *CreateSaleHandler) Handle(ctx context.Context, cmd CreateSaleCommand) (
 	if cmd.DiscountAmount > subtotal {
 		return nil, fmt.Errorf("%w: discount_amount exceeds subtotal", domain.ErrInvalidArgument)
 	}
-	total := subtotal - cmd.DiscountAmount
+	taxSettings, err := h.saleRepo.TaxSettings(ctx, tenantID)
+	if err != nil {
+		return nil, fmt.Errorf("load tax settings: %w", err)
+	}
+	taxAmount, total := domain.ApplyTax(subtotal-cmd.DiscountAmount, taxSettings)
 
 	saleID := uuid.NewV7()
 
@@ -149,6 +153,9 @@ func (h *CreateSaleHandler) Handle(ctx context.Context, cmd CreateSaleCommand) (
 		Items:          items,
 		Subtotal:       subtotal,
 		DiscountAmount: cmd.DiscountAmount,
+		TaxMode:        taxSettings.Mode,
+		TaxRatePercent: taxSettings.RatePercent,
+		TaxAmount:      taxAmount,
 		Total:          total,
 		Status:         "COMPLETED",
 		Notes:          cmd.Notes,
@@ -264,6 +271,9 @@ func buildSnapshot(sale *domain.Sale, items []domain.SaleItem) ([]byte, error) {
 		Items          []itemSnap `json:"items"`
 		Subtotal       float64    `json:"subtotal"`
 		DiscountAmount float64    `json:"discount_amount"`
+		TaxMode        string     `json:"tax_mode"`
+		TaxRatePercent float64    `json:"tax_rate_percent"`
+		TaxAmount      float64    `json:"tax_amount"`
 		Total          float64    `json:"total"`
 		Status         string     `json:"status"`
 		CompletedAt    time.Time  `json:"completed_at"`
@@ -288,6 +298,9 @@ func buildSnapshot(sale *domain.Sale, items []domain.SaleItem) ([]byte, error) {
 		Items:          snaps,
 		Subtotal:       sale.Subtotal,
 		DiscountAmount: sale.DiscountAmount,
+		TaxMode:        string(sale.TaxMode),
+		TaxRatePercent: sale.TaxRatePercent,
+		TaxAmount:      sale.TaxAmount,
 		Total:          sale.Total,
 		Status:         sale.Status,
 		CompletedAt:    sale.CompletedAt,

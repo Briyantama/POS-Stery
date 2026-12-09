@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"time"
 
 	"uuid"
 )
@@ -35,6 +36,22 @@ type StockRepository interface {
 		lowStockOnly bool,
 		limit, offset int,
 	) ([]*StockItem, int, error)
+}
+
+// StockMovement is one row of the append-only stock ledger.
+type StockMovement struct {
+	ID        uuid.UUID
+	ProductID uuid.UUID
+	Delta     int64
+	Reason    StockUpdateReason
+	RefID     string
+	CreatedAt time.Time
+}
+
+// MovementRepository reads the stock ledger, newest first. Writes happen inside StockRepository
+// (same transaction as the quantity change), never on their own.
+type MovementRepository interface {
+	ListMovements(ctx context.Context, tenantID, storeID, productID uuid.UUID, limit, offset int) ([]*StockMovement, int, error)
 }
 
 // ThresholdRepository handles persistence of low-stock thresholds.

@@ -37,8 +37,9 @@ type supplierLister interface {
 	List(ctx context.Context, tenantID uuid.UUID, limit, offset int) ([]*domain.Supplier, int, error)
 }
 
-type orderLister interface {
+type orderReader interface {
 	List(ctx context.Context, tenantID, storeID uuid.UUID, status string, limit, offset int) ([]*domain.PurchaseOrder, int, error)
+	Get(ctx context.Context, tenantID, storeID, orderID uuid.UUID) (*domain.PurchaseOrder, error)
 }
 
 // HTTPHandler serves the supplier and purchase-order routes.
@@ -47,7 +48,7 @@ type HTTPHandler struct {
 	createOrder  orderCreator
 	receiveStock stockReceiver
 	suppliers    supplierLister
-	orders       orderLister
+	orders       orderReader
 	verifier     authn.Verifier
 	requireStore func(http.Handler) http.Handler
 }
@@ -58,7 +59,7 @@ func NewHTTPHandler(
 	createOrder orderCreator,
 	receiveStock stockReceiver,
 	suppliers supplierLister,
-	orders orderLister,
+	orders orderReader,
 	verifier authn.Verifier,
 	requireStore func(http.Handler) http.Handler,
 ) *HTTPHandler {
@@ -78,6 +79,7 @@ func (h *HTTPHandler) Register(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/suppliers", tenantScoped(h.createSupplier, "admin"))
 	mux.Handle("GET /api/v1/purchase-orders", storeScoped(h.listOrders, "admin", "stock_manager"))
 	mux.Handle("POST /api/v1/purchase-orders", storeScoped(h.createPurchaseOrder, "admin", "stock_manager"))
+	mux.Handle("GET /api/v1/purchase-orders/{id}", storeScoped(h.getOrder, "admin", "stock_manager"))
 	mux.Handle("POST /api/v1/purchase-orders/{id}/receive", storeScoped(h.receive, "admin", "stock_manager"))
 }
 
@@ -257,6 +259,24 @@ func (h *HTTPHandler) listOrders(w http.ResponseWriter, r *http.Request) {
 		items = append(items, toOrderDTO(o))
 	}
 	httpx.WriteSuccess(w, http.StatusOK, page{items, pg, perPage, total})
+}
+
+func (h *HTTPHandler) getOrder(w http.ResponseWriter, r *http.Request) {
+	tenantID, storeID, ok := scope(w, r, true)
+	if !ok {
+		return
+	}
+	orderID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusNotFound, "not found")
+		return
+	}
+	o, err := h.orders.Get(r.Context(), tenantID, storeID, orderID)
+	if err != nil {
+		writeDomainError(w, r, err)
+		return
+	}
+	httpx.WriteSuccess(w, http.StatusOK, toOrderDTO(o))
 }
 
 func (h *HTTPHandler) receive(w http.ResponseWriter, r *http.Request) {

@@ -62,9 +62,22 @@ func (g get) FindByID(context.Context, uuid.UUID, uuid.UUID) (*domain.Product, e
 	return g.prod(), g.err
 }
 
+type cats struct{ *stub }
+
+func (c cats) Create(_ context.Context, tid uuid.UUID, name string) (*domain.Category, error) {
+	c.gotTID = tid
+	return &domain.Category{ID: uuid.NewV7(), TenantID: tid, Name: name}, c.err
+}
+func (c cats) Rename(_ context.Context, tid, id uuid.UUID, name string) (*domain.Category, error) {
+	return &domain.Category{ID: id, TenantID: tid, Name: name}, c.err
+}
+func (c cats) List(context.Context, uuid.UUID, int, int) ([]*domain.Category, int, error) {
+	return []*domain.Category{{ID: uuid.NewV7(), Name: "drinks"}}, 1, c.err
+}
+
 func serve(s *stub, method, path, token, body string) *httptest.ResponseRecorder {
 	mux := http.NewServeMux()
-	product.NewHTTPHandler(s, upd{s}, srch{s}, get{s}, verifier{}).Register(mux)
+	product.NewHTTPHandler(s, upd{s}, srch{s}, get{s}, cats{s}, verifier{}).Register(mux)
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
 	if body != "" {
 		r.Header.Set("Content-Type", "application/json")
@@ -127,5 +140,50 @@ func TestEnvelopeAndTenantFromClaim(t *testing.T) {
 	}
 	if w.Header().Get("Location") == "" {
 		t.Fatal("missing Location")
+	}
+}
+
+func TestCategoryRoutes(t *testing.T) {
+	id := "/api/v1/categories/" + uuid.NewV7().String()
+	cases := []struct {
+		name, method, path, token, body string
+		err                             error
+		want                            int
+	}{
+		{"list as cashier", "GET", "/api/v1/categories?page=1&per_page=5", "cashier", "", nil, 200},
+		{"list bad per_page", "GET", "/api/v1/categories?per_page=101", "admin", "", nil, 400},
+		{"list no token", "GET", "/api/v1/categories", "", "", nil, 401},
+		{"create", "POST", "/api/v1/categories", "admin", `{"name":"drinks"}`, nil, 201},
+		{"create as cashier", "POST", "/api/v1/categories", "cashier", `{"name":"drinks"}`, nil, 403},
+		{"create body tenant_id", "POST", "/api/v1/categories", "admin", `{"name":"d","tenant_id":"x"}`, nil, 400},
+		{"create invalid", "POST", "/api/v1/categories", "admin", `{"name":""}`, domain.ErrInvalidArgument, 422},
+		{"rename", "PUT", id, "admin", `{"name":"food"}`, nil, 200},
+		{"rename missing", "PUT", id, "admin", `{"name":"food"}`, domain.ErrNotFound, 404},
+		{"rename bad id", "PUT", "/api/v1/categories/x", "admin", `{"name":"food"}`, nil, 404},
+		{"internal", "POST", "/api/v1/categories", "admin", `{"name":"d"}`, errors.New("db secret"), 500},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := &stub{err: c.err}
+			rec := serve(s, c.method, c.path, c.token, c.body)
+			if rec.Code != c.want {
+				t.Fatalf("want %d, got %d: %s", c.want, rec.Code, rec.Body)
+			}
+			if c.want == 201 && (rec.Header().Get("Location") == "" || s.gotTID != tenantID) {
+				t.Fatalf("create: Location %q, tenant %s", rec.Header().Get("Location"), s.gotTID)
+			}
+			if c.want == 500 && strings.Contains(rec.Body.String(), "secret") {
+				t.Fatal("internal error text leaked")
+			}
+			if c.want == 200 {
+				var env struct {
+					Success bool            `json:"success"`
+					Data    json.RawMessage `json:"data"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || !env.Success || len(env.Data) == 0 {
+					t.Fatalf("bad envelope %s", rec.Body)
+				}
+			}
+		})
 	}
 }

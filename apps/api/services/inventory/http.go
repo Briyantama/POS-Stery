@@ -42,6 +42,10 @@ type listItemsHandler interface {
 	Handle(ctx context.Context, qry queries.ListItemsQuery) (queries.ListItemsResult, error)
 }
 
+type listMovementsHandler interface {
+	Handle(ctx context.Context, qry queries.ListMovementsQuery) (queries.ListMovementsResult, error)
+}
+
 // HTTPHandler serves the /api/v1/inventory routes.
 type HTTPHandler struct {
 	addItem      addItemHandler
@@ -49,6 +53,7 @@ type HTTPHandler struct {
 	setThreshold setThresholdHandler
 	getItem      getItemHandler
 	listItems    listItemsHandler
+	movements    listMovementsHandler
 	verifier     authn.Verifier
 	requireStore func(http.Handler) http.Handler
 }
@@ -60,12 +65,13 @@ func NewHTTPHandler(
 	setThreshold setThresholdHandler,
 	getItem getItemHandler,
 	listItems listItemsHandler,
+	movements listMovementsHandler,
 	verifier authn.Verifier,
 	requireStore func(http.Handler) http.Handler,
 ) *HTTPHandler {
 	return &HTTPHandler{
 		addItem: addItem, updateStock: updateStock, setThreshold: setThreshold,
-		getItem: getItem, listItems: listItems, verifier: verifier, requireStore: requireStore,
+		getItem: getItem, listItems: listItems, movements: movements, verifier: verifier, requireStore: requireStore,
 	}
 }
 
@@ -84,6 +90,7 @@ func (h *HTTPHandler) Register(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/inventory/{product_id}", wrap(h.get))
 	mux.Handle("PUT /api/v1/inventory/{product_id}/threshold", wrap(h.putThreshold))
 	mux.Handle("PATCH /api/v1/inventory/{product_id}/stock", wrap(h.patchStock))
+	mux.Handle("GET /api/v1/inventory/{product_id}/movements", wrap(h.listMovementsOf))
 }
 
 type itemJSON struct {
@@ -296,4 +303,42 @@ func (h *HTTPHandler) patchStock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteSuccess(w, http.StatusOK, map[string]any{"item": toItem(res.Item), "low_stock_alert": res.LowStockAlert})
+}
+
+type movementJSON struct {
+	ID          string    `json:"id"`
+	ProductID   string    `json:"product_id"`
+	Delta       int64     `json:"delta"`
+	Reason      string    `json:"reason"`
+	ReferenceID string    `json:"reference_id"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// listMovementsOf serves one product's stock ledger, newest first.
+func (h *HTTPHandler) listMovementsOf(w http.ResponseWriter, r *http.Request) {
+	tenant, store, ok := scope(w, r)
+	if !ok {
+		return
+	}
+	pid, ok := productID(w, r)
+	if !ok {
+		return
+	}
+	page, perPage, err := httpx.PageParams(r, defaultPerPage, maxPerPage)
+	if err != nil {
+		httpx.WriteError(w, http.StatusUnprocessableEntity, "invalid paging")
+		return
+	}
+	res, err := h.movements.Handle(r.Context(), queries.ListMovementsQuery{
+		TenantID: tenant, StoreID: store, ProductID: pid, Limit: perPage, Offset: (page - 1) * perPage,
+	})
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	items := make([]movementJSON, 0, len(res.Items))
+	for _, m := range res.Items {
+		items = append(items, movementJSON{m.ID.String(), m.ProductID.String(), m.Delta, string(m.Reason), m.RefID, m.CreatedAt})
+	}
+	httpx.WriteSuccess(w, http.StatusOK, map[string]any{"items": items, "page": page, "per_page": perPage, "total": res.Total})
 }
