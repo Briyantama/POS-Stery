@@ -10,7 +10,7 @@ Multi-tenant Point of Sale SaaS platform for retail store chains. Supports multi
 Browser
     │
     ▼
-apps/admin, apps/cashier  ← SvelteKit server proxy, JWT in httpOnly cookies
+apps/web  ← SvelteKit server proxy, JWT in httpOnly cookies
     │  REST /api/v1, envelope {success,data,error}
     ▼
 apps/api  ← one Go binary: net/http ServeMux, RS256 JWT, jti blacklist, roles, rate limits
@@ -38,8 +38,7 @@ Shared Go and web code comes from the sibling repo `stery-kit` (Go module `githu
 
 | App | Port | Description |
 |---|---|---|
-| `apps/admin` | 5173 | Tenant admin dashboard (SvelteKit) |
-| `apps/cashier` | 5174 | Cashier POS with offline PWA support (SvelteKit) |
+| `apps/web` | 5173 | Admin dashboard and cashier POS with offline PWA support (one SvelteKit app) |
 
 ### Observability
 
@@ -89,8 +88,7 @@ make down      # stop API and compose
 Frontends:
 
 ```bash
-cd apps/admin && npm install && npm run dev      # :5173
-cd apps/cashier && npm install && npm run dev    # :5174
+cd apps/web && npm install && npm run dev      # :5173
 ```
 
 ---
@@ -112,7 +110,7 @@ Migrations are goose files in `apps/api/internal/db/migrations/NNNN_name.sql` wi
 
 ### SvelteKit apps
 
-`npm run dev`, `npm run check`, `npm run build`, `npm run test:unit` in `apps/admin` or `apps/cashier`.
+`npm run dev`, `npm run check`, `npm run build`, `npm run test:unit` in `apps/web`.
 
 ### PM2
 
@@ -121,8 +119,7 @@ Migrations are goose files in `apps/api/internal/db/migrations/NNNN_name.sql` wi
 | Name | Port | |
 |---|---|---|
 | `pos-api-8000` | 8000 | Go API (`go run ./cmd/api` in `apps/api`) |
-| `pos-admin-5173` | 5173 | Admin dashboard |
-| `pos-cashier-5174` | 5174 | Cashier POS |
+| `pos-web-5173` | 5173 | Web (admin + cashier) |
 
 ```bash
 pm2 start ecosystem.config.cjs

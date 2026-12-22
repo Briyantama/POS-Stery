@@ -18,8 +18,7 @@ apps/api/                     one Go module github.com/Briyantama/POS-Stery (Go 
   services/<name>/            auth product inventory sales supplier customer
     domain/ application/{commands,queries}/ infrastructure/   business logic, ports, adapters
     http.go                   HTTPHandler.Register(mux): routes "VERB /api/v1/..."
-apps/admin/                   SvelteKit admin dashboard (adapter-node, :5173)
-apps/cashier/                 SvelteKit cashier POS + PWA service worker (adapter-node, :5174)
+apps/web/                     SvelteKit admin dashboard + cashier POS (one app, role-split routes, PWA service worker, adapter-node, :5173)
 packages/ui/                  shared Svelte components
 deploy/docker-compose.yml     Dragonfly (Postgres runs outside compose)
 scripts/check.sh              quality gate, stages go and web
@@ -46,7 +45,7 @@ go test ./services/inventory/... # one package
 gofmt -l . && go vet ./...
 ```
 
-Frontends (`apps/admin`, `apps/cashier`): `npm install`, `npm run dev`, `npm run check`, `npm run test:unit`. Node >= 20.19.
+Frontend (`apps/web`): `npm install`, `npm run dev`, `npm run check`, `npm run test:unit`. Node >= 20.19.
 
 The full `scripts/check.sh` runs in GitHub CI. Locally run targeted Go tests, `npm run check` and Vitest. `go test -race` needs cgo and runs in CI only.
 
@@ -57,8 +56,7 @@ The full `scripts/check.sh` runs in GitHub CI. Locally run targeted Go tests, `n
 | Port | Name | Type |
 |------|------|------|
 | 8000 | pos-api-8000 | Go API (`go run ./cmd/api` in `apps/api`) |
-| 5173 | pos-admin-5173 | SvelteKit admin |
-| 5174 | pos-cashier-5174 | SvelteKit cashier |
+| 5173 | pos-web-5173 | SvelteKit web (admin + cashier) |
 
 `pm2 start ecosystem.config.cjs`, `pm2 restart all`, `pm2 logs pos-api-8000`, `pm2 status`. Port 8080 on this machine belongs to an unrelated Apache.
 
