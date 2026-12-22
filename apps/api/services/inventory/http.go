@@ -161,19 +161,10 @@ func (h *HTTPHandler) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	page, perPage := 1, defaultPerPage
-	var err error
-	if v := q.Get("page"); v != "" {
-		if page, err = strconv.Atoi(v); err != nil || page < 1 {
-			httpx.WriteError(w, http.StatusUnprocessableEntity, "invalid page")
-			return
-		}
-	}
-	if v := q.Get("per_page"); v != "" {
-		if perPage, err = strconv.Atoi(v); err != nil || perPage < 1 || perPage > maxPerPage {
-			httpx.WriteError(w, http.StatusUnprocessableEntity, "invalid per_page")
-			return
-		}
+	page, perPage, err := httpx.PageParams(r, defaultPerPage, maxPerPage)
+	if err != nil {
+		httpx.WriteError(w, http.StatusUnprocessableEntity, "invalid paging")
+		return
 	}
 	low := false
 	if v := q.Get("low_stock_only"); v != "" {

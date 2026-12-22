@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"github.com/Briyantama/POS-Stery/services/auth"
-	"github.com/Briyantama/POS-Stery/services/auth/application"
 	"github.com/Briyantama/POS-Stery/services/auth/application/commands"
 	"github.com/Briyantama/POS-Stery/services/auth/domain"
 	"github.com/Briyantama/stery-kit/go/authn"
+	"github.com/Briyantama/stery-kit/go/session"
 	"uuid"
 )
 
@@ -35,36 +35,29 @@ type stub struct {
 	calls    int
 }
 
-func (s *stub) claims() application.TokenClaims {
-	return application.TokenClaims{UserID: "u1", TenantID: "t1", Role: "admin", Email: "a@x.io"}
-}
-
 func (s *stub) Handle(_ context.Context, _ commands.LoginCommand) (*commands.LoginResult, error) {
 	s.calls++
 	if s.loginErr != nil {
 		return nil, s.loginErr
 	}
-	return &commands.LoginResult{AccessToken: "at", RefreshToken: "rt", ExpiresAt: time.Unix(1, 0).UTC(), Claims: s.claims()}, nil
+	return &commands.LoginResult{SessionToken: "opaque", Identity: commands.Identity{UserID: "u1", TenantID: "t1", Role: "admin", Email: "a@x.io"}}, nil
 }
 
-type refreshStub struct{}
+type logoutStub struct{ token string }
 
-func (refreshStub) Handle(context.Context, commands.RefreshCommand) (*commands.RefreshResult, error) {
-	return &commands.RefreshResult{AccessToken: "at2", RefreshToken: "rt2"}, nil
+func (l *logoutStub) Handle(_ context.Context, token string) error { l.token = token; return nil }
+
+type logoutAllStub struct{ tenant, user string }
+
+func (l *logoutAllStub) Handle(_ context.Context, tenant, user string) error {
+	l.tenant, l.user = tenant, user
+	return nil
 }
-
-type logoutStub struct{}
-
-func (logoutStub) Handle(context.Context, commands.LogoutCommand) error { return nil }
-
-type logoutAllStub struct{}
-
-func (logoutAllStub) Handle(context.Context, commands.LogoutAllCommand) error { return nil }
 
 type sessionsStub struct{}
 
-func (sessionsStub) Handle(context.Context, commands.ListSessionsQuery) (*commands.ListSessionsResult, error) {
-	return &commands.ListSessionsResult{Sessions: []commands.SessionInfo{{ID: uuid.NewV7(), FamilyID: uuid.NewV7()}}}, nil
+func (sessionsStub) Handle(context.Context, string, string) ([]session.Info, error) {
+	return []session.Info{{ID: "abc", UserAgent: "ua", IP: "1.2.3.xxx"}}, nil
 }
 
 type storesStub struct{}
@@ -75,7 +68,7 @@ func (storesStub) ListByTenant(context.Context, domain.TenantID) ([]*domain.Stor
 
 func newMux(s *stub) *http.ServeMux {
 	mux := http.NewServeMux()
-	auth.NewHTTPHandler(s, refreshStub{}, logoutStub{}, logoutAllStub{}, sessionsStub{}, storesStub{}, stubVerifier{}, nil).Register(mux)
+	auth.NewHTTPHandler(s, &logoutStub{}, &logoutAllStub{}, sessionsStub{}, storesStub{}, stubVerifier{}, nil, true, 8*time.Hour, "").Register(mux)
 	return mux
 }
 
@@ -93,7 +86,7 @@ func TestStoresAdminOnly(t *testing.T) {
 
 func TestStoresList(t *testing.T) {
 	mux := http.NewServeMux()
-	auth.NewHTTPHandler(&stub{}, refreshStub{}, logoutStub{}, logoutAllStub{}, sessionsStub{}, storesStub{}, tenantVerifier{}, nil).Register(mux)
+	auth.NewHTTPHandler(&stub{}, &logoutStub{}, &logoutAllStub{}, sessionsStub{}, storesStub{}, tenantVerifier{}, nil, true, 8*time.Hour, "").Register(mux)
 	rec := do(mux, "GET", "/api/v1/stores", "admin", "")
 	want := `"data":{"items":[{"id":"11111111-1111-1111-1111-111111111111","name":"Main"}]}`
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), want) {
@@ -127,7 +120,8 @@ func do(mux *http.ServeMux, method, path, token, body string) *httptest.Response
 	return rec
 }
 
-func TestLoginEnvelope(t *testing.T) {
+// Login answers who the caller is and sets the stery_session cookie; no token is in the body.
+func TestLoginSetsSessionCookie(t *testing.T) {
 	rec := do(newMux(&stub{}), "POST", "/api/v1/login", "", `{"email":"a@x.io","password":"p"}`)
 	if rec.Code != 200 {
 		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
@@ -135,15 +129,43 @@ func TestLoginEnvelope(t *testing.T) {
 	var env struct {
 		Success bool           `json:"success"`
 		Data    map[string]any `json:"data"`
-		Error   *string        `json:"error"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
 		t.Fatal(err)
 	}
 	claims, _ := env.Data["claims"].(map[string]any)
-	if !env.Success || env.Error != nil || env.Data["access_token"] != "at" || env.Data["refresh_token"] != "rt" || claims["role"] != "admin" {
-		t.Fatalf("unexpected envelope: %s", rec.Body)
+	if !env.Success || claims["role"] != "admin" || strings.Contains(rec.Body.String(), "opaque") {
+		t.Fatalf("unexpected body: %s", rec.Body)
 	}
+	var c *http.Cookie
+	for _, x := range rec.Result().Cookies() {
+		if x.Name == "stery_session" {
+			c = x
+		}
+	}
+	if c == nil || c.Value != "opaque" || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode || c.MaxAge != 8*3600 || c.Path != "/" {
+		t.Fatalf("session cookie wrong: %+v", c)
+	}
+}
+
+// Logout hands the session token (from the cookie) to the use case and expires the cookie.
+func TestLogoutRevokesCookieSessionAndClearsIt(t *testing.T) {
+	out := &logoutStub{}
+	mux := http.NewServeMux()
+	auth.NewHTTPHandler(&stub{}, out, &logoutAllStub{}, sessionsStub{}, storesStub{}, stubVerifier{}, nil, true, time.Hour, "").Register(mux)
+	req := httptest.NewRequest("POST", "/api/v1/logout", nil)
+	req.AddCookie(&http.Cookie{Name: "stery_session", Value: "admin"})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != 200 || out.token != "admin" {
+		t.Fatalf("status = %d token = %q", rec.Code, out.token)
+	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "stery_session" && c.MaxAge < 0 && c.Value == "" {
+			return
+		}
+	}
+	t.Error("logout did not expire the cookie")
 }
 
 func TestLoginRejectsBodyTenantID(t *testing.T) {
@@ -168,7 +190,7 @@ func TestAuthorization(t *testing.T) {
 		{"logout-all ok", "POST", "/api/v1/auth/logout-all", "admin", 200},
 		{"sessions without token", "GET", "/api/v1/auth/sessions", "", 401},
 		{"sessions ok", "GET", "/api/v1/auth/sessions", "admin", 200},
-		{"refresh is public", "POST", "/api/v1/auth/refresh", "", 415},
+		{"refresh is gone", "POST", "/api/v1/auth/refresh", "", 404},
 	} {
 		if got := do(mux, tc.method, tc.path, tc.token, "").Code; got != tc.want {
 			t.Errorf("%s: status = %d, want %d", tc.name, got, tc.want)

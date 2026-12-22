@@ -99,6 +99,8 @@ func TestStatuses(t *testing.T) {
 		want                            int
 	}{
 		{"list 200", "GET", "/api/v1/products", "cashier", "", nil, 200},
+		{"list bad per_page", "GET", "/api/v1/products?per_page=101", "cashier", "", nil, 400},
+		{"list bad page", "GET", "/api/v1/products?page=0", "cashier", "", nil, 400},
 		{"get 200", "GET", "/api/v1/products/" + id, "cashier", "", nil, 200},
 		{"create 201", "POST", "/api/v1/products", "admin", ok, nil, 201},
 		{"update 200", "PUT", "/api/v1/products/" + id, "admin", `{"name":"w","is_active":true}`, nil, 200},

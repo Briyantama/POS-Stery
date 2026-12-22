@@ -46,9 +46,7 @@ func (r *StockRepository) AddItem(ctx context.Context, item *domain.StockItem) e
 	})
 }
 
-// UpdateStock atomically applies delta to the quantity using a single UPDATE … RETURNING.
-// The UPDATE only matches when the result stays >= 0; zero rows yield ErrNotFound
-// (no such item) or ErrStockWouldGoNegative (item exists but stock is insufficient).
+// UpdateStock atomically applies delta to the quantity in its own tenant transaction.
 func (r *StockRepository) UpdateStock(
 	ctx context.Context,
 	tenantID, storeID, productID uuid.UUID,
@@ -57,42 +55,54 @@ func (r *StockRepository) UpdateStock(
 	refID string,
 ) (*domain.StockItem, error) {
 	var result *domain.StockItem
-
-	err := pgtenant.WithTenantTx(ctx, r.pool, tenantID.String(), storeID.String(), func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `
-			UPDATE inventory.stock_items
-			SET
-				quantity   = quantity + $1,
-				updated_at = NOW()
-			WHERE tenant_id  = $2
-			  AND store_id   = $3
-			  AND product_id = $4
-			  AND quantity + $1 >= 0
-			RETURNING id, tenant_id, store_id, product_id, quantity, created_at, updated_at
-		`, delta, tenantID, storeID, productID)
-
-		item, err := scanStockItem(row)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				var exists bool
-				if qerr := tx.QueryRow(ctx, `
-					SELECT EXISTS (SELECT 1 FROM inventory.stock_items
-					WHERE tenant_id = $1 AND store_id = $2 AND product_id = $3)
-				`, tenantID, storeID, productID).Scan(&exists); qerr != nil {
-					return fmt.Errorf("check stock item: %w", qerr)
-				}
-				if exists {
-					return domain.ErrStockWouldGoNegative
-				}
-				return fmt.Errorf("stock item: %w", domain.ErrNotFound)
-			}
-			return fmt.Errorf("update stock: %w", err)
-		}
-		result = item
-		return insertMovement(ctx, tx, tenantID, storeID, productID, delta, domain.StockUpdateReason(reason), refID)
+	err := pgtenant.WithTenantTx(ctx, r.pool, tenantID.String(), storeID.String(), func(tx pgx.Tx) (err error) {
+		result, err = ApplyDelta(ctx, tx, tenantID, storeID, productID, delta, reason, refID)
+		return err
 	})
-
 	return result, err
+}
+
+// ApplyDelta adjusts stock inside the caller's tenant transaction, so another module (sales) can
+// commit or roll back the change together with its own rows. The UPDATE only matches when the
+// result stays >= 0; zero rows yield ErrNotFound (no such item) or ErrStockWouldGoNegative.
+func ApplyDelta(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, storeID, productID uuid.UUID,
+	delta int64,
+	reason string,
+	refID string,
+) (*domain.StockItem, error) {
+	row := tx.QueryRow(ctx, `
+		UPDATE inventory.stock_items
+		SET
+			quantity   = quantity + $1,
+			updated_at = NOW()
+		WHERE tenant_id  = $2
+		  AND store_id   = $3
+		  AND product_id = $4
+		  AND quantity + $1 >= 0
+		RETURNING id, tenant_id, store_id, product_id, quantity, created_at, updated_at
+	`, delta, tenantID, storeID, productID)
+
+	item, err := scanStockItem(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			var exists bool
+			if qerr := tx.QueryRow(ctx, `
+				SELECT EXISTS (SELECT 1 FROM inventory.stock_items
+				WHERE tenant_id = $1 AND store_id = $2 AND product_id = $3)
+			`, tenantID, storeID, productID).Scan(&exists); qerr != nil {
+				return nil, fmt.Errorf("check stock item: %w", qerr)
+			}
+			if exists {
+				return nil, domain.ErrStockWouldGoNegative
+			}
+			return nil, fmt.Errorf("stock item: %w", domain.ErrNotFound)
+		}
+		return nil, fmt.Errorf("update stock: %w", err)
+	}
+	return item, insertMovement(ctx, tx, tenantID, storeID, productID, delta, domain.StockUpdateReason(reason), refID)
 }
 
 // insertMovement appends a ledger row inside the stock change's transaction.

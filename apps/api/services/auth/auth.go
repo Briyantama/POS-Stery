@@ -1,39 +1,38 @@
-// Package auth is the POS identity service: login, refresh, logout, sessions and store validation.
+// Package auth is the POS identity service: login (opaque session cookie), logout, sessions and store validation.
 package auth
 
 import (
-	"fmt"
 	"log/slog"
 	"net/http"
 
 	"github.com/Briyantama/POS-Stery/services/auth/application/commands"
-	"github.com/Briyantama/POS-Stery/services/auth/infrastructure/jwt"
 	"github.com/Briyantama/POS-Stery/services/auth/infrastructure/postgres"
-	"github.com/Briyantama/POS-Stery/services/auth/infrastructure/redisstore"
 	"github.com/Briyantama/stery-kit/go/authn"
 	"github.com/Briyantama/stery-kit/go/httpx"
+	"github.com/Briyantama/stery-kit/go/session"
 	"uuid"
 )
 
+// SessionKeyPrefix namespaces POS sessions in Dragonfly.
+const SessionKeyPrefix = "pos:session:"
+
 // Build wires the repositories, command handlers and HTTP handler.
 func Build(d Deps) (*HTTPHandler, error) {
-	signer, err := jwt.NewRSASigner(d.Config.JWTPrivateKeyPath, d.Config.JWTPublicKeyPath, redisstore.NewTokenBlacklist(d.Redis))
-	if err != nil {
-		return nil, fmt.Errorf("jwt signer: %w", err)
-	}
+	sessions := session.NewStore(d.Redis, SessionKeyPrefix, d.Config.SessionIdleTTL, d.Config.SessionMaxAge)
 	users := postgres.NewUserRepository(d.Pool)
 	stores := postgres.NewStoreRepository(d.Pool)
-	refreshTokens := postgres.NewRefreshTokenRepository(d.Pool)
 
 	return NewHTTPHandler(
-		commands.NewLoginHandler(users, stores, signer, refreshTokens),
-		commands.NewRefreshHandler(refreshTokens, users, signer, slog.Default()),
-		commands.NewLogoutHandler(refreshTokens, signer),
-		commands.NewLogoutAllHandler(refreshTokens, signer),
-		commands.NewListSessionsHandler(refreshTokens, signer),
+		commands.NewLoginHandler(users, stores, sessions),
+		commands.NewLogout(sessions),
+		commands.NewLogoutAll(sessions),
+		commands.NewListSessions(sessions),
 		stores,
-		d.Verifier,
+		sessions,
 		d.LoginLimit,
+		d.Config.SecureCookie,
+		d.Config.SessionIdleTTL,
+		d.Config.CookieDomain,
 	), nil
 }
 
@@ -63,7 +62,7 @@ func RequireStore(d Deps) func(http.Handler) http.Handler {
 				}
 				owns, err := stores.ExistsInTenant(r.Context(), tid, sid)
 				if err != nil {
-					slog.ErrorContext(r.Context(), "validate store", "error", fmt.Errorf("check store ownership: %w", err), "tenant_id", claims.TenantID)
+					slog.ErrorContext(r.Context(), "validate store", "error", err, "tenant_id", claims.TenantID)
 					httpx.WriteError(w, http.StatusInternalServerError, "internal error")
 					return
 				}

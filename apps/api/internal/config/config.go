@@ -7,11 +7,14 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
-	defaultHTTPPort = "8000"
-	maxPort         = 65535
+	defaultHTTPPort    = "8000"
+	defaultSessionIdle = 8 * time.Hour
+	defaultSessionMax  = 30 * 24 * time.Hour
+	maxPort            = 65535
 )
 
 // Config is the validated process configuration.
@@ -24,9 +27,11 @@ type Config struct {
 	RedisPassword string
 	RedisTLS      bool
 
-	// Paths to the PEM files holding the RS256 key pair.
-	JWTPrivateKeyPath string
-	JWTPublicKeyPath  string
+	// Opaque session (cookie stery_session): sliding idle lifetime, absolute cap, cookie attributes.
+	SessionIdleTTL time.Duration
+	SessionMaxAge  time.Duration
+	SecureCookie   bool
+	CookieDomain   string // empty = host-only; the suite parent domain is open question OQ-3
 
 	LogLevel string
 
@@ -53,13 +58,15 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 
 	cfg := Config{
-		HTTPPort:          fallback("PORT", defaultHTTPPort),
-		DatabaseURL:       required("DATABASE_URL"),
-		RedisAddr:         required("REDIS_ADDR"),
-		RedisPassword:     getenv("REDIS_PASSWORD"),
-		JWTPrivateKeyPath: required("JWT_RS256_PRIVATE_KEY_PATH"),
-		JWTPublicKeyPath:  required("JWT_RS256_PUBLIC_KEY_PATH"),
-		LogLevel:          fallback("LOG_LEVEL", "info"),
+		HTTPPort:       fallback("PORT", defaultHTTPPort),
+		DatabaseURL:    required("DATABASE_URL"),
+		RedisAddr:      required("REDIS_ADDR"),
+		RedisPassword:  getenv("REDIS_PASSWORD"),
+		SessionIdleTTL: defaultSessionIdle,
+		SessionMaxAge:  defaultSessionMax,
+		SecureCookie:   true,
+		CookieDomain:   getenv("SESSION_COOKIE_DOMAIN"),
+		LogLevel:       fallback("LOG_LEVEL", "info"),
 	}
 
 	if n, err := strconv.Atoi(cfg.HTTPPort); err != nil || n < 1 || n > maxPort {
@@ -71,6 +78,29 @@ func Load(getenv func(string) string) (Config, error) {
 			problems = append(problems, "REDIS_TLS must be true or false")
 		}
 		cfg.RedisTLS = useTLS
+	}
+	for _, d := range []struct {
+		name string
+		dst  *time.Duration
+	}{{"SESSION_IDLE_TTL", &cfg.SessionIdleTTL}, {"SESSION_MAX_AGE", &cfg.SessionMaxAge}} {
+		if raw := getenv(d.name); raw != "" {
+			v, err := time.ParseDuration(raw)
+			if err != nil || v <= 0 {
+				problems = append(problems, d.name+" must be a positive duration such as 8h")
+				continue
+			}
+			*d.dst = v
+		}
+	}
+	if cfg.SessionIdleTTL > cfg.SessionMaxAge {
+		problems = append(problems, "SESSION_IDLE_TTL must not exceed SESSION_MAX_AGE")
+	}
+	if raw := getenv("SESSION_COOKIE_SECURE"); raw != "" {
+		secure, err := strconv.ParseBool(raw)
+		if err != nil {
+			problems = append(problems, "SESSION_COOKIE_SECURE must be true or false")
+		}
+		cfg.SecureCookie = secure
 	}
 	switch cfg.LogLevel {
 	case "debug", "info", "warn", "error":
@@ -115,7 +145,7 @@ func parseProxies(raw string) ([]netip.Prefix, bool) {
 // String summarizes the configuration with every secret redacted.
 func (c Config) String() string {
 	return fmt.Sprintf(
-		"Config{http=:%s logLevel=%s redis=%s redisTLS=%t jwtKeys=%s,%s trustedProxies=%d database=[redacted] redisPassword=[redacted]}",
-		c.HTTPPort, c.LogLevel, c.RedisAddr, c.RedisTLS, c.JWTPrivateKeyPath, c.JWTPublicKeyPath, len(c.TrustedProxies),
+		"Config{http=:%s logLevel=%s redis=%s redisTLS=%t sessionIdle=%s secureCookie=%t trustedProxies=%d database=[redacted] redisPassword=[redacted]}",
+		c.HTTPPort, c.LogLevel, c.RedisAddr, c.RedisTLS, c.SessionIdleTTL, c.SecureCookie, len(c.TrustedProxies),
 	)
 }

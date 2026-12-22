@@ -8,11 +8,11 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/Briyantama/POS-Stery/services/auth/application"
 	"github.com/Briyantama/POS-Stery/services/auth/application/commands"
 	"github.com/Briyantama/POS-Stery/services/auth/domain"
 	"github.com/Briyantama/stery-kit/go/authn"
 	"github.com/Briyantama/stery-kit/go/httpx"
+	"github.com/Briyantama/stery-kit/go/session"
 	"uuid"
 )
 
@@ -22,20 +22,16 @@ type loginer interface {
 	Handle(ctx context.Context, cmd commands.LoginCommand) (*commands.LoginResult, error)
 }
 
-type refresher interface {
-	Handle(ctx context.Context, cmd commands.RefreshCommand) (*commands.RefreshResult, error)
-}
-
 type logouter interface {
-	Handle(ctx context.Context, cmd commands.LogoutCommand) error
+	Handle(ctx context.Context, token string) error
 }
 
 type logoutAller interface {
-	Handle(ctx context.Context, cmd commands.LogoutAllCommand) error
+	Handle(ctx context.Context, tenantID, userID string) error
 }
 
 type sessionLister interface {
-	Handle(ctx context.Context, q commands.ListSessionsQuery) (*commands.ListSessionsResult, error)
+	Handle(ctx context.Context, tenantID, userID string) ([]session.Info, error)
 }
 
 type storeLister interface {
@@ -45,29 +41,39 @@ type storeLister interface {
 // HTTPHandler serves the auth routes.
 type HTTPHandler struct {
 	login      loginer
-	refresh    refresher
 	logout     logouter
 	logoutAll  logoutAller
 	sessions   sessionLister
 	stores     storeLister
 	verifier   authn.Verifier
 	loginLimit func(http.Handler) http.Handler
+	cookie     cookieSpec
+}
+
+// cookieSpec describes the stery_session cookie the API sets on login.
+type cookieSpec struct {
+	secure bool
+	maxAge time.Duration
+	domain string // empty = host-only; the suite's parent domain is open question OQ-3
 }
 
 func NewHTTPHandler(
 	login loginer,
-	refresh refresher,
 	logout logouter,
 	logoutAll logoutAller,
 	sessions sessionLister,
 	stores storeLister,
 	verifier authn.Verifier,
 	loginLimit func(http.Handler) http.Handler,
+	secureCookie bool,
+	cookieMaxAge time.Duration,
+	cookieDomain string,
 ) *HTTPHandler {
-	return &HTTPHandler{login: login, refresh: refresh, logout: logout, logoutAll: logoutAll, sessions: sessions, stores: stores, verifier: verifier, loginLimit: loginLimit}
+	return &HTTPHandler{login: login, logout: logout, logoutAll: logoutAll, sessions: sessions, stores: stores, verifier: verifier, loginLimit: loginLimit,
+		cookie: cookieSpec{secure: secureCookie, maxAge: cookieMaxAge, domain: cookieDomain}}
 }
 
-// Register mounts the routes. Login and refresh are public (the credentials are in the body).
+// Register mounts the routes. Login is public (the credentials are in the body); it sets the session cookie.
 func (h *HTTPHandler) Register(mux *http.ServeMux) {
 	authenticated := func(fn http.HandlerFunc) http.Handler {
 		return authn.Authenticate(h.verifier)(authn.WithRole("admin", "cashier")(fn))
@@ -78,7 +84,6 @@ func (h *HTTPHandler) Register(mux *http.ServeMux) {
 		login = h.loginLimit(login)
 	}
 	mux.Handle("POST /api/v1/login", login)
-	mux.HandleFunc("POST /api/v1/auth/refresh", h.handleRefresh)
 	mux.Handle("POST /api/v1/logout", authenticated(h.handleLogout))
 	mux.Handle("POST /api/v1/auth/logout-all", authenticated(h.handleLogoutAll))
 	mux.Handle("GET /api/v1/auth/sessions", authenticated(h.handleSessions))
@@ -93,22 +98,16 @@ type claimsResponse struct {
 	Email    string `json:"email"`
 }
 
-type tokenResponse struct {
-	AccessToken  string         `json:"access_token"`
-	RefreshToken string         `json:"refresh_token"`
-	TokenType    string         `json:"token_type"`
-	ExpiresAt    time.Time      `json:"expires_at"`
-	Claims       claimsResponse `json:"claims"`
+// sessionResponse is the login body: who the caller is. The session itself is only in the cookie.
+type sessionResponse struct {
+	Claims claimsResponse `json:"claims"`
 }
 
-func newTokenResponse(access, refresh string, expiresAt time.Time, c application.TokenClaims) tokenResponse {
-	return tokenResponse{
-		AccessToken:  access,
-		RefreshToken: refresh,
-		TokenType:    "Bearer",
-		ExpiresAt:    expiresAt,
-		Claims:       claimsResponse{UserID: c.UserID, TenantID: c.TenantID, StoreID: c.StoreID, Role: c.Role, Email: c.Email},
-	}
+func (h *HTTPHandler) setCookie(w http.ResponseWriter, value string, maxAge time.Duration) {
+	http.SetCookie(w, &http.Cookie{
+		Name: authn.SessionCookie, Value: value, Path: "/", Domain: h.cookie.domain,
+		MaxAge: int(maxAge.Seconds()), HttpOnly: true, Secure: h.cookie.secure, SameSite: http.SameSiteLaxMode,
+	})
 }
 
 func (h *HTTPHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -135,73 +134,48 @@ func (h *HTTPHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, r, err, "invalid credentials")
 		return
 	}
-	httpx.WriteSuccess(w, http.StatusOK, newTokenResponse(res.AccessToken, res.RefreshToken, res.ExpiresAt, res.Claims))
+	h.setCookie(w, res.SessionToken, h.cookie.maxAge)
+	id := res.Identity
+	httpx.WriteSuccess(w, http.StatusOK, sessionResponse{Claims: claimsResponse{UserID: id.UserID, TenantID: id.TenantID, StoreID: id.StoreID, Role: id.Role, Email: id.Email}})
 }
 
-func (h *HTTPHandler) handleRefresh(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		RefreshToken string `json:"refresh_token"`
-	}
-	if !httpx.DecodeJSON(w, r, &body, maxBody) {
-		return
-	}
-	if body.RefreshToken == "" {
-		httpx.WriteError(w, http.StatusUnprocessableEntity, "refresh token is required")
-		return
-	}
-	res, err := h.refresh.Handle(r.Context(), commands.RefreshCommand{
-		RefreshToken: body.RefreshToken,
-		UserAgent:    r.UserAgent(),
-		IPAddress:    clientIP(r),
-	})
-	if err != nil {
-		writeAuthError(w, r, err, "invalid refresh token")
-		return
-	}
-	httpx.WriteSuccess(w, http.StatusOK, newTokenResponse(res.AccessToken, res.RefreshToken, res.ExpiresAt, res.Claims))
-}
-
-// handleLogout revokes the presented access token and, when given, a refresh token.
-// The body is optional.
+// handleLogout ends the presented session and clears the cookie.
 func (h *HTTPHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		RefreshToken string `json:"refresh_token"`
-	}
-	if r.ContentLength != 0 && !httpx.DecodeJSON(w, r, &body, maxBody) {
-		return
-	}
-	if err := h.logout.Handle(r.Context(), commands.LogoutCommand{AccessToken: authn.Bearer(r), RefreshToken: body.RefreshToken}); err != nil {
+	if err := h.logout.Handle(r.Context(), authn.Token(r)); err != nil {
 		writeAuthError(w, r, err, "unauthorized")
 		return
 	}
+	h.setCookie(w, "", -time.Second)
 	httpx.WriteSuccess(w, http.StatusOK, map[string]bool{"logged_out": true})
 }
 
 func (h *HTTPHandler) handleLogoutAll(w http.ResponseWriter, r *http.Request) {
-	if err := h.logoutAll.Handle(r.Context(), commands.LogoutAllCommand{AccessToken: authn.Bearer(r)}); err != nil {
+	c, _ := authn.FromContext(r.Context())
+	if err := h.logoutAll.Handle(r.Context(), c.TenantID, c.UserID); err != nil {
 		writeAuthError(w, r, err, "unauthorized")
 		return
 	}
+	h.setCookie(w, "", -time.Second)
 	httpx.WriteSuccess(w, http.StatusOK, map[string]bool{"logged_out": true})
 }
 
 func (h *HTTPHandler) handleSessions(w http.ResponseWriter, r *http.Request) {
-	res, err := h.sessions.Handle(r.Context(), commands.ListSessionsQuery{AccessToken: authn.Bearer(r)})
+	c, _ := authn.FromContext(r.Context())
+	list, err := h.sessions.Handle(r.Context(), c.TenantID, c.UserID)
 	if err != nil {
 		writeAuthError(w, r, err, "unauthorized")
 		return
 	}
-	type session struct {
+	type item struct {
 		SessionID string    `json:"session_id"`
-		FamilyID  string    `json:"family_id"`
 		IssuedAt  time.Time `json:"issued_at"`
 		ExpiresAt time.Time `json:"expires_at"`
 		UserAgent string    `json:"user_agent"`
 		IPAddress string    `json:"ip_address"`
 	}
-	out := make([]session, len(res.Sessions))
-	for i, s := range res.Sessions {
-		out[i] = session{s.ID.String(), s.FamilyID.String(), s.IssuedAt, s.ExpiresAt, s.UserAgent, s.IPAddress}
+	out := make([]item, len(list))
+	for i, s := range list {
+		out[i] = item{s.ID, s.CreatedAt, s.ExpiresAt, s.UserAgent, s.IP}
 	}
 	httpx.WriteSuccess(w, http.StatusOK, out)
 }

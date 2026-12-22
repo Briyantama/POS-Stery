@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"time"
 
+	invdomain "github.com/Briyantama/POS-Stery/services/inventory/domain"
+	invpg "github.com/Briyantama/POS-Stery/services/inventory/infrastructure/postgres"
 	"github.com/Briyantama/POS-Stery/services/sales/domain"
 	"github.com/Briyantama/stery-kit/go/pgtenant"
 	"github.com/jackc/pgx/v5"
@@ -24,7 +26,8 @@ func NewSaleRepository(pool *pgxpool.Pool) *SaleRepository {
 	return &SaleRepository{pool: pool}
 }
 
-// Create persists the sale, its line items, and the receipt in a single transaction.
+// Create persists the sale, its line items and receipt and deducts stock for every item in one
+// transaction: a failure anywhere (including insufficient stock) rolls everything back.
 func (r *SaleRepository) Create(ctx context.Context, sale *domain.Sale, items []domain.SaleItem, receipt *domain.Receipt) error {
 	storeID := sale.StoreID.String()
 	return pgtenant.WithTenantTx(ctx, r.pool, sale.TenantID.String(), storeID, func(tx pgx.Tx) error {
@@ -48,8 +51,17 @@ func (r *SaleRepository) Create(ctx context.Context, sale *domain.Sale, items []
 			return fmt.Errorf("insert sale: %w", err)
 		}
 
-		// Insert line items
+		// Insert line items and deduct their stock
 		for _, item := range items {
+			if _, err := invpg.ApplyDelta(ctx, tx, sale.TenantID, sale.StoreID, item.ProductID, -int64(item.Quantity), "SALE", sale.ID.String()); err != nil {
+				switch {
+				case errors.Is(err, invdomain.ErrStockWouldGoNegative):
+					return fmt.Errorf("deduct stock for product %s: %w: %w", item.ProductID, domain.ErrStockWouldGoNegative, err)
+				case errors.Is(err, invdomain.ErrNotFound):
+					return fmt.Errorf("deduct stock for product %s: %w: %w", item.ProductID, domain.ErrNotFound, err)
+				}
+				return fmt.Errorf("deduct stock for product %s: %w", item.ProductID, err)
+			}
 			_, err := tx.Exec(ctx,
 				`INSERT INTO sales.sale_items
 					(id, tenant_id, sale_id, product_id, quantity, unit_price, discount, line_total)
@@ -74,6 +86,18 @@ func (r *SaleRepository) Create(ctx context.Context, sale *domain.Sale, items []
 			return fmt.Errorf("insert receipt: %w", err)
 		}
 
+		// Sale.Completed goes into the outbox in the same transaction (ADR-0003).
+		eventID := uuid.NewV7()
+		envelope, err := saleCompletedEnvelope(eventID, sale)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO sales.outbox (id, tenant_id, event_type, payload) VALUES ($1,$2,$3,$4)`,
+			eventID, sale.TenantID, SaleCompletedEventType, envelope,
+		); err != nil {
+			return fmt.Errorf("insert outbox: %w", err)
+		}
 		return nil
 	})
 }

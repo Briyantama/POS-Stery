@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/Briyantama/stery-kit/go/authn"
@@ -123,15 +122,10 @@ func (h *HTTPHandler) list(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	page, per := atoiOr(q.Get("page"), 1), atoiOr(q.Get("per_page"), 20)
-	if page < 1 {
-		page = 1
-	}
-	if per < 1 {
-		per = 20
-	}
-	if per > 100 {
-		per = 100
+	page, per, err := httpx.PageParams(r, 20, 100)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	res, err := h.search.Handle(r.Context(), queries.SearchProductsQuery{
 		TenantID: tid, Query: q.Get("q"), Category: category, Limit: per, Offset: (page - 1) * per,
@@ -145,13 +139,6 @@ func (h *HTTPHandler) list(w http.ResponseWriter, r *http.Request) {
 		items = append(items, toJSON(p))
 	}
 	httpx.WriteSuccess(w, http.StatusOK, map[string]any{"items": items, "page": page, "per_page": per, "total": res.Total})
-}
-
-func atoiOr(s string, def int) int {
-	if n, err := strconv.Atoi(s); err == nil {
-		return n
-	}
-	return def
 }
 
 func (h *HTTPHandler) getOne(w http.ResponseWriter, r *http.Request) {

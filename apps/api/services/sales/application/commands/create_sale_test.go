@@ -14,23 +14,6 @@ import (
 
 // ---- stubs ----
 
-type stubInventory struct {
-	deductErr    error
-	restoreErr   error
-	deductCalls  int
-	restoreCalls int
-}
-
-func (s *stubInventory) DeductStock(_ context.Context, _, _, _ string, _ int64, _ string) error {
-	s.deductCalls++
-	return s.deductErr
-}
-
-func (s *stubInventory) RestoreStock(_ context.Context, _, _, _ string, _ int64, _ string) error {
-	s.restoreCalls++
-	return s.restoreErr
-}
-
 type stubSaleRepo struct {
 	createErr error
 	tax       domain.TaxSettings
@@ -69,13 +52,6 @@ func (s stubPrices) UnitPrice(_ context.Context, _, _ uuid.UUID) (float64, error
 	return s.price, nil
 }
 
-type stubPublisher struct{ published bool }
-
-func (s *stubPublisher) PublishSaleCompleted(_ context.Context, _ *domain.Sale) error {
-	s.published = true
-	return nil
-}
-
 // ---- helpers ----
 
 func validCmd() commands.CreateSaleCommand {
@@ -89,8 +65,8 @@ func validCmd() commands.CreateSaleCommand {
 	}
 }
 
-func newHandler(inv *stubInventory, repo *stubSaleRepo, pub *stubPublisher) *commands.CreateSaleHandler {
-	return commands.NewCreateSaleHandler(repo, inv, stubPrices{}, pub)
+func newHandler(repo *stubSaleRepo) *commands.CreateSaleHandler {
+	return commands.NewCreateSaleHandler(repo, stubPrices{})
 }
 
 // ---- tests ----
@@ -99,7 +75,7 @@ func TestCreateSaleHandler_MissingTenantID(t *testing.T) {
 	cmd := validCmd()
 	cmd.TenantID = ""
 
-	_, err := newHandler(&stubInventory{}, &stubSaleRepo{}, &stubPublisher{}).Handle(context.Background(), cmd)
+	_, err := newHandler(&stubSaleRepo{}).Handle(context.Background(), cmd)
 	if !errors.Is(err, domain.ErrInvalidArgument) {
 		t.Fatalf("want ErrInvalidArgument, got %v", err)
 	}
@@ -109,7 +85,7 @@ func TestCreateSaleHandler_NoItems(t *testing.T) {
 	cmd := validCmd()
 	cmd.Items = nil
 
-	_, err := newHandler(&stubInventory{}, &stubSaleRepo{}, &stubPublisher{}).Handle(context.Background(), cmd)
+	_, err := newHandler(&stubSaleRepo{}).Handle(context.Background(), cmd)
 	if !errors.Is(err, domain.ErrInvalidArgument) {
 		t.Fatalf("want ErrInvalidArgument, got %v", err)
 	}
@@ -119,7 +95,7 @@ func TestCreateSaleHandler_NegativeQuantity(t *testing.T) {
 	cmd := validCmd()
 	cmd.Items[0].Quantity = -1
 
-	_, err := newHandler(&stubInventory{}, &stubSaleRepo{}, &stubPublisher{}).Handle(context.Background(), cmd)
+	_, err := newHandler(&stubSaleRepo{}).Handle(context.Background(), cmd)
 	if !errors.Is(err, domain.ErrInvalidArgument) {
 		t.Fatalf("want ErrInvalidArgument, got %v", err)
 	}
@@ -127,38 +103,21 @@ func TestCreateSaleHandler_NegativeQuantity(t *testing.T) {
 
 func TestCreateSaleHandler_StockShortage(t *testing.T) {
 	cmd := validCmd()
-	inv := &stubInventory{deductErr: domain.ErrStockWouldGoNegative}
-	pub := &stubPublisher{}
-	repo := &stubSaleRepo{}
+	repo := &stubSaleRepo{createErr: domain.ErrStockWouldGoNegative}
 
-	_, err := newHandler(inv, repo, pub).Handle(context.Background(), cmd)
+	_, err := newHandler(repo).Handle(context.Background(), cmd)
 	if !errors.Is(err, domain.ErrStockWouldGoNegative) {
 		t.Fatalf("want ErrStockWouldGoNegative, got %v", err)
 	}
-	if pub.published {
-		t.Error("event must not be published on stock failure")
-	}
 }
 
-func TestCreateSaleHandler_DBFailureTriggersCompensation(t *testing.T) {
+func TestCreateSaleHandler_DBFailureStopsEvent(t *testing.T) {
 	cmd := validCmd()
-	cmd.Items = append(cmd.Items, commands.SaleItemInput{
-		ProductID: uuid.NewV7().String(), Quantity: 1,
-	})
-
-	inv := &stubInventory{}
 	repo := &stubSaleRepo{createErr: errors.New("db down")}
-	pub := &stubPublisher{}
 
-	_, err := newHandler(inv, repo, pub).Handle(context.Background(), cmd)
+	_, err := newHandler(repo).Handle(context.Background(), cmd)
 	if err == nil {
 		t.Fatal("want error on DB failure, got nil")
-	}
-	if inv.restoreCalls != len(cmd.Items) {
-		t.Errorf("want %d compensation calls, got %d", len(cmd.Items), inv.restoreCalls)
-	}
-	if pub.published {
-		t.Error("event must not be published after DB failure")
 	}
 }
 
@@ -168,11 +127,9 @@ func TestCreateSaleHandler_HappyPath(t *testing.T) {
 		{ProductID: uuid.NewV7().String(), Quantity: 3, Discount: 1.0},
 	}
 
-	inv := &stubInventory{}
 	repo := &stubSaleRepo{}
-	pub := &stubPublisher{}
 
-	res, err := newHandler(inv, repo, pub).Handle(context.Background(), cmd)
+	res, err := newHandler(repo).Handle(context.Background(), cmd)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -186,18 +143,12 @@ func TestCreateSaleHandler_HappyPath(t *testing.T) {
 	if res.Sale.Subtotal != 29.0 {
 		t.Errorf("want subtotal=29, got %v", res.Sale.Subtotal)
 	}
-	if inv.deductCalls != 1 {
-		t.Errorf("want 1 deduct call, got %d", inv.deductCalls)
-	}
-	if !pub.published {
-		t.Error("event must be published on success")
-	}
 }
 
 func TestCreateSaleHandler_ChargesProductPrice(t *testing.T) {
 	// The client has no way to send a price; the product price (10) is what is charged.
 	cmd := validCmd() // qty 2
-	res, err := newHandler(&stubInventory{}, &stubSaleRepo{}, &stubPublisher{}).Handle(context.Background(), cmd)
+	res, err := newHandler(&stubSaleRepo{}).Handle(context.Background(), cmd)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -217,13 +168,13 @@ func TestCreateSaleHandler_InvalidDiscounts(t *testing.T) {
 	} {
 		cmd := validCmd() // line total 20
 		mutate(&cmd)
-		inv := &stubInventory{}
-		_, err := newHandler(inv, &stubSaleRepo{}, &stubPublisher{}).Handle(context.Background(), cmd)
+		repo := &stubSaleRepo{}
+		_, err := newHandler(repo).Handle(context.Background(), cmd)
 		if !errors.Is(err, domain.ErrInvalidArgument) {
 			t.Errorf("%s: want ErrInvalidArgument, got %v", name, err)
 		}
-		if inv.deductCalls != 0 {
-			t.Errorf("%s: stock must not be touched", name)
+		if repo.saved != nil {
+			t.Errorf("%s: nothing must be persisted", name)
 		}
 	}
 }
@@ -245,7 +196,7 @@ func TestCreateSaleHandler_PPN(t *testing.T) {
 			cmd := validCmd() // 2 x 10.00
 			cmd.DiscountAmount = 2
 			repo := &stubSaleRepo{tax: tc.tax}
-			res, err := newHandler(&stubInventory{}, repo, &stubPublisher{}).Handle(context.Background(), cmd)
+			res, err := newHandler(repo).Handle(context.Background(), cmd)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -272,10 +223,10 @@ func TestCreateSaleHandler_PPN(t *testing.T) {
 	}
 }
 
-func TestCreateSaleHandler_TaxSettingsErrorStopsBeforeStock(t *testing.T) {
-	inv := &stubInventory{}
-	_, err := newHandler(inv, &stubSaleRepo{taxErr: errors.New("db down")}, &stubPublisher{}).Handle(context.Background(), validCmd())
-	if err == nil || inv.deductCalls != 0 {
-		t.Fatalf("err = %v, deduct calls = %d; want error and no stock change", err, inv.deductCalls)
+func TestCreateSaleHandler_TaxSettingsErrorStopsBeforePersist(t *testing.T) {
+	repo := &stubSaleRepo{taxErr: errors.New("db down")}
+	_, err := newHandler(repo).Handle(context.Background(), validCmd())
+	if err == nil || repo.saved != nil {
+		t.Fatalf("err = %v, saved = %v; want error and nothing persisted", err, repo.saved)
 	}
 }

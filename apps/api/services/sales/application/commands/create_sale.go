@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/Briyantama/POS-Stery/services/sales/application"
@@ -36,39 +35,32 @@ type CreateSaleResult struct {
 	Receipt *domain.Receipt
 }
 
-// CreateSaleHandler orchestrates the synchronous saga pattern for sale creation:
-// validate → deduct stock (with compensation) → persist → publish event.
+// CreateSaleHandler orchestrates the sale creation:
+// validate → price → persist sale, stock deduction and outbox event in one DB transaction.
 type CreateSaleHandler struct {
-	saleRepo  domain.SaleRepository
-	inventory application.InventoryUpdater
-	prices    application.PriceReader
-	publisher application.EventPublisher
+	saleRepo domain.SaleRepository
+	prices   application.PriceReader
 }
 
 // NewCreateSaleHandler wires the handler with its dependencies.
 func NewCreateSaleHandler(
 	saleRepo domain.SaleRepository,
-	inventory application.InventoryUpdater,
 	prices application.PriceReader,
-	publisher application.EventPublisher,
 ) *CreateSaleHandler {
 	return &CreateSaleHandler{
-		saleRepo:  saleRepo,
-		inventory: inventory,
-		prices:    prices,
-		publisher: publisher,
+		saleRepo: saleRepo,
+		prices:   prices,
 	}
 }
 
-// Handle executes the create-sale saga.
+// Handle executes the create-sale flow.
 //
 // Saga steps:
 //  1. Validate inputs.
 //  2. Calculate subtotal / total.
-//  3. Deduct stock for each item; compensate on any failure.
-//  4. Persist sale + items + receipt in one DB transaction.
-//     On DB failure: compensate all previous deductions.
-//  5. Publish Sale.Completed (best-effort).
+//  3. Build the receipt snapshot.
+//  4. Persist sale + items + receipt + stock deduction in one DB transaction.
+//     Sale.Completed is written to sales.outbox in that same transaction and relayed after commit.
 func (h *CreateSaleHandler) Handle(ctx context.Context, cmd CreateSaleCommand) (*CreateSaleResult, error) {
 	// ── 1. Validate ──────────────────────────────────────────────────────────
 	if err := validateCreateSaleCommand(cmd); err != nil {
@@ -162,37 +154,9 @@ func (h *CreateSaleHandler) Handle(ctx context.Context, cmd CreateSaleCommand) (
 		CompletedAt:    time.Now().UTC(),
 	}
 
-	// ── 3. Deduct stock (compensating saga) ──────────────────────────────────
-	type compensated struct {
-		productID string
-		quantity  int64
-	}
-	var compensations []compensated
-
-	compensate := func() {
-		// Detached: a cancelled request must not strand the deducted stock.
-		ctx := context.WithoutCancel(ctx)
-		for _, c := range compensations {
-			if err := h.inventory.RestoreStock(ctx, cmd.TenantID, cmd.StoreID, c.productID, c.quantity, saleID.String()); err != nil {
-				slog.WarnContext(ctx, "stock restore failed during compensation",
-					"tenant_id", cmd.TenantID, "product_id", c.productID, "quantity", c.quantity, "error", err,
-				)
-			}
-		}
-	}
-
-	for _, item := range cmd.Items {
-		if err := h.inventory.DeductStock(ctx, cmd.TenantID, cmd.StoreID, item.ProductID, int64(item.Quantity), saleID.String()); err != nil {
-			compensate()
-			return nil, fmt.Errorf("deduct stock for product %s: %w", item.ProductID, err)
-		}
-		compensations = append(compensations, compensated{productID: item.ProductID, quantity: int64(item.Quantity)})
-	}
-
-	// ── 4. Persist sale atomically ────────────────────────────────────────────
+	// ── 3. Receipt snapshot ──────────────────────────────────────────────────
 	snapshot, err := buildSnapshot(sale, items)
 	if err != nil {
-		compensate()
 		return nil, fmt.Errorf("build receipt snapshot: %w", err)
 	}
 
@@ -206,15 +170,7 @@ func (h *CreateSaleHandler) Handle(ctx context.Context, cmd CreateSaleCommand) (
 	}
 
 	if err := h.saleRepo.Create(ctx, sale, items, receipt); err != nil {
-		compensate()
 		return nil, fmt.Errorf("persist sale: %w", err)
-	}
-
-	// ── 5. Publish event (best-effort) ────────────────────────────────────────
-	if err := h.publisher.PublishSaleCompleted(ctx, sale); err != nil {
-		slog.WarnContext(ctx, "sale event publish failed (best-effort)",
-			"tenant_id", cmd.TenantID, "sale_id", saleID.String(), "error", err,
-		)
 	}
 
 	return &CreateSaleResult{Sale: sale, Receipt: receipt}, nil
