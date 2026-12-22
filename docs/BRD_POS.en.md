@@ -248,7 +248,7 @@ Open research questions:
 
 | ID | Decision | Options / question | Interim default |
 |---|---|---|---|
-| D-POS-01 | VAT/tax on the receipt | Rate, inclusive or exclusive, per product or per store, e-faktur obligation | `tbd` |
+| D-POS-01 | VAT/tax on the receipt | Rate, inclusive or exclusive, per product or per store, e-faktur obligation | Decided 2026-12-09: per-tenant setting (OFF, INCLUSIVE, EXCLUSIVE; OFF by default), rate stored per tenant and on each sale, shown on the receipt; not per product or store. Rate value, rounding rule and e-faktur: `tbd` (accountant). See ADR-0004 |
 | D-POS-02 | Receipt print medium | Thermal printer (ESC/POS), browser print, PDF, send via WhatsApp/email | `tbd` |
 | D-POS-03 | Cashier offline scope | Sales queue only or also local product search; stock handling at sync; maximum offline duration | `tbd` |
 | D-POS-04 | Payment methods | Set of methods, whether QRIS is recorded only; no payment gateway | `tbd` |
