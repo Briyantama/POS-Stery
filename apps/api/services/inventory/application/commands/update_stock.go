@@ -63,6 +63,13 @@ func (h *UpdateStockHandler) Handle(ctx context.Context, cmd UpdateStockCommand)
 	if cmd.ProductID == uuid.Nil() {
 		return UpdateStockResult{}, fmt.Errorf("productID required: %w", domain.ErrInvalidArgument)
 	}
+	switch domain.StockUpdateReason(cmd.Reason) {
+	case "":
+		cmd.Reason = string(domain.ReasonAdjustment)
+	case domain.ReasonSale, domain.ReasonReceipt, domain.ReasonAdjustment:
+	default:
+		return UpdateStockResult{}, fmt.Errorf("invalid reason %q: %w", cmd.Reason, domain.ErrInvalidArgument)
+	}
 	if cmd.Delta == 0 {
 		return UpdateStockResult{}, fmt.Errorf("delta must be non-zero: %w", domain.ErrInvalidArgument)
 	}

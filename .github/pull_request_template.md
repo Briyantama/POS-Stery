@@ -16,7 +16,7 @@ Must be green before merge (jobs in `.github/workflows/ci.yml`; see `docs/engine
 
 - [ ] `image` (docker build of `apps/api/Dockerfile`)
 - [ ] `go` (gofmt, vet, golangci-lint, `go test -race ./... -cover` on postgres 18.6 + Dragonfly)
-- [ ] `web` (`npm run check` in `apps/admin` and `apps/cashier`; `test:unit` where defined)
+- [ ] `web` (`npm run check` in `apps/web`; `test:unit` where defined)
 
 ## Definition of Done
 

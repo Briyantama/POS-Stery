@@ -15,17 +15,21 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Briyantama/stery-kit/go/events"
 	"github.com/Briyantama/stery-kit/go/httpx"
 	"github.com/Briyantama/stery-kit/go/ratelimit"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Briyantama/POS-Stery/internal/config"
+	"github.com/Briyantama/POS-Stery/internal/outbox"
+	"github.com/Briyantama/POS-Stery/services/customer"
 )
 
 const (
 	eventStream       = "pos:events"
 	globalLimit       = 300 // requests per minute per client IP
+	outboxInterval    = time.Second
 	connectTimeout    = 10 * time.Second
 	shutdownTimeout   = 30 * time.Second
 	readHeaderTimeout = 5 * time.Second
@@ -73,6 +77,13 @@ func run(ctx context.Context, getenv func(string) string) error {
 	if err != nil {
 		return err
 	}
+	go outbox.New(pool, events.NewPublisher(rdb, eventStream), "sales.outbox").Run(ctx, outboxInterval)
+	host, _ := os.Hostname()
+	go func() {
+		if err := customer.RunLoyaltyConsumer(ctx, rdb, pool, eventStream, "loyalty-"+host); err != nil {
+			slog.Error("loyalty consumer stopped", "error", err)
+		}
+	}()
 	global := ratelimit.Middleware(rdb, "pos:ratelimit:global:", globalLimit, time.Minute, ratelimit.ClientIP)
 	srv := &http.Server{
 		Addr:              ":" + cfg.HTTPPort,

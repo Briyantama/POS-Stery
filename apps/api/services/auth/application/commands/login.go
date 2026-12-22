@@ -2,14 +2,11 @@ package commands
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"fmt"
-	"time"
 
-	"github.com/Briyantama/POS-Stery/services/auth/application"
 	"github.com/Briyantama/POS-Stery/services/auth/domain"
+	"github.com/Briyantama/stery-kit/go/session"
 	"golang.org/x/crypto/bcrypt"
 	"uuid"
 )
@@ -23,27 +20,33 @@ type LoginCommand struct {
 	IPAddress string
 }
 
+// SessionIssuer creates the opaque session behind the stery_session cookie (implemented by session.Store).
+type SessionIssuer interface {
+	Create(ctx context.Context, d session.Data) (token string, err error)
+}
+
+// Identity is who the new session belongs to.
+type Identity struct {
+	UserID   string
+	TenantID string
+	StoreID  string // empty for admin sessions
+	Role     string
+	Email    string
+}
+
 type LoginResult struct {
-	AccessToken  string
-	RefreshToken string
-	ExpiresAt    time.Time
-	Claims       application.TokenClaims
+	SessionToken string
+	Identity     Identity
 }
 
 type LoginHandler struct {
-	users            domain.UserRepository
-	stores           domain.StoreRepository
-	signer           application.TokenSigner
-	refreshTokenRepo domain.RefreshTokenRepository
+	users    domain.UserRepository
+	stores   domain.StoreRepository
+	sessions SessionIssuer
 }
 
-func NewLoginHandler(
-	users domain.UserRepository,
-	stores domain.StoreRepository,
-	signer application.TokenSigner,
-	refreshTokenRepo domain.RefreshTokenRepository,
-) *LoginHandler {
-	return &LoginHandler{users: users, stores: stores, signer: signer, refreshTokenRepo: refreshTokenRepo}
+func NewLoginHandler(users domain.UserRepository, stores domain.StoreRepository, sessions SessionIssuer) *LoginHandler {
+	return &LoginHandler{users: users, stores: stores, sessions: sessions}
 }
 
 func (h *LoginHandler) Handle(ctx context.Context, cmd LoginCommand) (*LoginResult, error) {
@@ -90,46 +93,15 @@ func (h *LoginHandler) Handle(ctx context.Context, cmd LoginCommand) (*LoginResu
 		storeID = cmd.StoreID
 	}
 
-	claims := application.TokenClaims{
-		UserID:   user.ID.String(),
-		TenantID: user.TenantID.String(),
-		StoreID:  storeID,
-		Role:     role,
-		Email:    user.Email,
-	}
-
-	accessToken, expiresAt, err := h.signer.Issue(claims)
+	id := Identity{UserID: user.ID.String(), TenantID: user.TenantID.String(), StoreID: storeID, Role: role, Email: user.Email}
+	token, err := h.sessions.Create(ctx, session.Data{
+		UserID: id.UserID, TenantID: id.TenantID, StoreID: id.StoreID, Email: id.Email,
+		Roles: []string{role}, UserAgent: cmd.UserAgent, IP: cmd.IPAddress,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("issue token: %w", err)
+		return nil, fmt.Errorf("create session: %w", err)
 	}
-
-	rawRefresh, hashRefresh, err := generateRefreshToken()
-	if err != nil {
-		return nil, fmt.Errorf("generate refresh token: %w", err)
-	}
-
-	now := time.Now().UTC()
-	rt := &domain.RefreshToken{
-		ID:        uuid.NewV7(),
-		UserID:    user.ID,
-		TenantID:  user.TenantID,
-		FamilyID:  uuid.NewV7(), // new family per login
-		TokenHash: hashRefresh,
-		IssuedAt:  now,
-		ExpiresAt: now.Add(domain.RefreshTokenTTL),
-		UserAgent: cmd.UserAgent,
-		IPAddress: cmd.IPAddress,
-	}
-	if err := h.refreshTokenRepo.Create(ctx, rt); err != nil {
-		return nil, fmt.Errorf("store refresh token: %w", err)
-	}
-
-	return &LoginResult{
-		AccessToken:  accessToken,
-		RefreshToken: rawRefresh,
-		ExpiresAt:    expiresAt,
-		Claims:       claims,
-	}, nil
+	return &LoginResult{SessionToken: token, Identity: id}, nil
 }
 
 // resolveTenantID determines the tenant for a login. An explicit tenant_id
@@ -151,17 +123,4 @@ func (h *LoginHandler) resolveTenantID(ctx context.Context, cmd LoginCommand) (u
 		return uuid.Nil(), fmt.Errorf("%w: invalid credentials", domain.ErrUnauthenticated)
 	}
 	return tenantID, nil
-}
-
-// generateRefreshToken creates a cryptographically secure random token.
-// Returns the raw (base64url) value sent to the client and its SHA-256 hex hash
-// for storage.
-func generateRefreshToken() (raw, hash string, err error) {
-	b := make([]byte, 32)
-	if _, err = rand.Read(b); err != nil {
-		return "", "", fmt.Errorf("generate refresh token bytes: %w", err)
-	}
-	raw = base64.RawURLEncoding.EncodeToString(b)
-	hash = hashToken(raw)
-	return raw, hash, nil
 }

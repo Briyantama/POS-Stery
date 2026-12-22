@@ -1,10 +1,6 @@
 package domain
 
-import (
-	"context"
-
-	"uuid"
-)
+import "context"
 
 type UserRepository interface {
 	FindByEmail(ctx context.Context, tenantID TenantID, email string) (*User, error)
@@ -20,14 +16,4 @@ type StoreRepository interface {
 	ExistsInTenant(ctx context.Context, tenantID TenantID, id StoreID) (bool, error)
 	// ListByTenant returns the tenant's stores ordered by name.
 	ListByTenant(ctx context.Context, tenantID TenantID) ([]*Store, error)
-}
-
-type RefreshTokenRepository interface {
-	Create(ctx context.Context, rt *RefreshToken) error
-	FindByHash(ctx context.Context, hash string) (*RefreshToken, error)
-	Revoke(ctx context.Context, id uuid.UUID, replacedBy *uuid.UUID) error
-	Rotate(ctx context.Context, oldID uuid.UUID, newRT *RefreshToken) error
-	RevokeFamily(ctx context.Context, familyID uuid.UUID) error
-	ListActiveSessions(ctx context.Context, userID, tenantID uuid.UUID) ([]*RefreshToken, error)
-	RevokeAllForUser(ctx context.Context, userID, tenantID uuid.UUID) error
 }

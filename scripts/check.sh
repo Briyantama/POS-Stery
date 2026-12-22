@@ -48,7 +48,7 @@ if has go; then
 fi
 
 if has web; then
-  for app in apps/admin apps/cashier; do
+  for app in apps/web; do
     echo "==> Web ($app): check"
     (cd "$app" && npm run check)
     if grep -q '"test:unit"' "$app/package.json"; then

@@ -248,7 +248,7 @@ Pertanyaan riset terbuka:
 
 | ID | Keputusan | Opsi / pertanyaan | Default sementara |
 |---|---|---|---|
-| D-POS-01 | PPN/pajak pada struk | Tarif, inklusif atau eksklusif, per produk atau per toko, kewajiban e-faktur | `tbd` |
+| D-POS-01 | PPN/pajak pada struk | Tarif, inklusif atau eksklusif, per produk atau per toko, kewajiban e-faktur | Diputuskan 2026-12-09: pengaturan per tenant (OFF, INCLUSIVE, EXCLUSIVE; default OFF), tarif disimpan per tenant dan pada tiap penjualan, tampil di struk; bukan per produk atau toko. Nilai tarif, aturan pembulatan, dan e-faktur: `tbd` (akuntan). Lihat ADR-0004 |
 | D-POS-02 | Media pencetakan struk | Printer termal (ESC/POS), cetak peramban, PDF, kirim WhatsApp/email | `tbd` |
 | D-POS-03 | Ruang lingkup offline kasir | Hanya antrean penjualan atau juga pencarian produk lokal; penanganan stok saat sinkron; durasi offline maksimum | `tbd` |
 | D-POS-04 | Metode pembayaran | Himpunan metode, apakah QRIS hanya dicatat; tidak ada payment gateway | `tbd` |

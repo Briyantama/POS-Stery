@@ -42,6 +42,7 @@ func Build(d Deps) (*HTTPHandler, error) {
 		commands.NewSetThresholdHandler(threshold),
 		queries.NewGetItemHandler(stock),
 		queries.NewListItemsHandler(stock),
+		queries.NewListMovementsHandler(postgres.NewMovementRepository(d.Pool)),
 		d.Verifier,
 		d.RequireStore,
 	), nil

@@ -67,6 +67,10 @@ func (s orderListStub) List(_ context.Context, _, _ uuid.UUID, _ string, _, _ in
 	return []*domain.PurchaseOrder{{ID: uuid.NewV7(), Status: domain.StatusPending}}, 1, s.err
 }
 
+func (s orderListStub) Get(_ context.Context, _, _, id uuid.UUID) (*domain.PurchaseOrder, error) {
+	return &domain.PurchaseOrder{ID: id, Status: domain.StatusPending}, s.err
+}
+
 func newMux(s *stub) *http.ServeMux {
 	h := supplier.NewHTTPHandler(s, orderStub{s}, receiveStub{s}, listStub{s}, orderListStub{s}, stubVerifier{},
 		func(next http.Handler) http.Handler { return next })
@@ -132,6 +136,9 @@ func TestStatusCodes(t *testing.T) {
 	}{
 		{"list suppliers", nil, "GET", "/api/v1/suppliers?page=2&per_page=5", "", 200},
 		{"list orders", nil, "GET", "/api/v1/purchase-orders", "", 200},
+		{"get order", nil, "GET", "/api/v1/purchase-orders/" + oid, "", 200},
+		{"get order missing", domain.ErrNotFound, "GET", "/api/v1/purchase-orders/" + oid, "", 404},
+		{"get order bad id", nil, "GET", "/api/v1/purchase-orders/not-a-uuid", "", 404},
 		{"create supplier", nil, "POST", "/api/v1/suppliers", `{"name":"a"}`, 201},
 		{"create order", nil, "POST", "/api/v1/purchase-orders", order, 201},
 		{"receive", nil, "POST", "/api/v1/purchase-orders/" + oid + "/receive", recv, 200},
@@ -157,5 +164,26 @@ func TestStatusCodes(t *testing.T) {
 				t.Fatal("internal error text leaked")
 			}
 		})
+	}
+}
+
+func TestGetOrder_RoleAndEnvelope(t *testing.T) {
+	path := "/api/v1/purchase-orders/" + uuid.NewV7().String()
+	mux := newMux(&stub{})
+	if got := do(mux, "GET", path, "", "").Code; got != 401 {
+		t.Fatalf("no token: want 401, got %d", got)
+	}
+	if got := do(mux, "GET", path, "cashier", "").Code; got != 403 {
+		t.Fatalf("cashier: want 403, got %d", got)
+	}
+	rec := do(mux, "GET", path, "stock_manager", "")
+	var env struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Status string `json:"status"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || rec.Code != 200 || !env.Success || env.Data.Status != "PENDING" {
+		t.Fatalf("bad response %d %s", rec.Code, rec.Body)
 	}
 }

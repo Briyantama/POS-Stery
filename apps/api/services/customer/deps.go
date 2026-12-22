@@ -1,6 +1,7 @@
 package customer
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/Briyantama/POS-Stery/services/customer/application/commands"
@@ -9,6 +10,7 @@ import (
 	"github.com/Briyantama/stery-kit/go/authn"
 	"github.com/Briyantama/stery-kit/go/events"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 )
 
 // Deps are the collaborators the customer service needs.
@@ -32,4 +34,11 @@ func Build(d Deps) (*HTTPHandler, error) {
 		d.Verifier,
 		d.RequireStore,
 	), nil
+}
+
+// RunLoyaltyConsumer awards loyalty points from Sale.Completed events on stream until ctx ends.
+func RunLoyaltyConsumer(ctx context.Context, rdb *redis.Client, pool *pgxpool.Pool, stream, consumerID string) error {
+	handler := infrastructure.LoyaltyHandler(postgres.NewSaleAwarder(pool))
+	return events.RunConsumer(ctx, rdb, stream, infrastructure.LoyaltyConsumerName, consumerID,
+		map[string]events.Handler{infrastructure.SaleCompletedEventType: handler})
 }

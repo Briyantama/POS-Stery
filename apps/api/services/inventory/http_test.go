@@ -88,9 +88,19 @@ func (l listStub) Handle(_ context.Context, _ queries.ListItemsQuery) (queries.L
 	return queries.ListItemsResult{Items: []*domain.StockItem{l.item()}, Total: 1}, nil
 }
 
+type movStub struct{ *stub }
+
+func (m movStub) Handle(_ context.Context, q queries.ListMovementsQuery) (queries.ListMovementsResult, error) {
+	m.gotTenant, m.gotProduct = q.TenantID, q.ProductID
+	if m.err != nil {
+		return queries.ListMovementsResult{}, m.err
+	}
+	return queries.ListMovementsResult{Items: []*domain.StockMovement{{ID: uuid.NewV7(), ProductID: q.ProductID, Delta: -2, Reason: domain.ReasonSale, RefID: "s1"}}, Total: 1}, nil
+}
+
 func newMux(s *stub) *http.ServeMux {
 	mux := http.NewServeMux()
-	inventory.NewHTTPHandler(addStub{s}, updStub{s}, thrStub{s}, getStub{s}, listStub{s}, stubVerifier{}, nil).Register(mux)
+	inventory.NewHTTPHandler(addStub{s}, updStub{s}, thrStub{s}, getStub{s}, listStub{s}, movStub{s}, stubVerifier{}, nil).Register(mux)
 	return mux
 }
 
@@ -107,7 +117,7 @@ func (lowListStub) Handle(context.Context, queries.ListItemsQuery) (queries.List
 func TestListIncludesProductAndThreshold(t *testing.T) {
 	s := &stub{}
 	mux := http.NewServeMux()
-	inventory.NewHTTPHandler(addStub{s}, updStub{s}, thrStub{s}, getStub{s}, lowListStub{}, stubVerifier{}, nil).Register(mux)
+	inventory.NewHTTPHandler(addStub{s}, updStub{s}, thrStub{s}, getStub{s}, lowListStub{}, movStub{s}, stubVerifier{}, nil).Register(mux)
 	rec := do(mux, "GET", "/api/v1/inventory", "admin", "")
 	var env struct {
 		Data struct {
@@ -193,6 +203,10 @@ func TestStatusCodes(t *testing.T) {
 		{"add duplicate", "POST", "/api/v1/inventory", `{"product_id":"` + prodID + `"}`, domain.ErrAlreadyExists, 409},
 		{"threshold ok", "PUT", good + "/threshold", `{"min_quantity":3}`, nil, 200},
 		{"threshold domain invalid", "PUT", good + "/threshold", `{"min_quantity":-1}`, domain.ErrInvalidArgument, 422},
+		{"movements ok", "GET", good + "/movements?page=1&per_page=5", "", nil, 200},
+		{"movements bad id", "GET", bad + "/movements", "", nil, 422},
+		{"movements bad paging", "GET", good + "/movements?per_page=0", "", nil, 422},
+		{"movements internal", "GET", good + "/movements", "", errors.New("db secret"), 500},
 		{"stock ok", "PATCH", good + "/stock", `{"quantity_delta":-2,"reason":"SALE"}`, nil, 200},
 		{"stock bad reason", "PATCH", good + "/stock", `{"quantity_delta":1,"reason":"X"}`, nil, 422},
 		{"stock negative", "PATCH", good + "/stock", `{"quantity_delta":-99}`, domain.ErrStockWouldGoNegative, 409},
@@ -208,5 +222,31 @@ func TestStatusCodes(t *testing.T) {
 				t.Fatalf("500 must hide the cause: %s", rec.Body.String())
 			}
 		})
+	}
+}
+
+func TestMovements_RoleAndShape(t *testing.T) {
+	path := "/api/v1/inventory/" + prodID + "/movements"
+	s := &stub{}
+	if rec := do(newMux(s), "GET", path, "cashier", ""); rec.Code != 403 {
+		t.Fatalf("cashier: want 403, got %d", rec.Code)
+	}
+	rec := do(newMux(s), "GET", path, "admin", "")
+	var env struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Items []map[string]any `json:"items"`
+			Total int              `json:"total"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || rec.Code != 200 || !env.Success || env.Data.Total != 1 {
+		t.Fatalf("bad response %d %s", rec.Code, rec.Body)
+	}
+	m := env.Data.Items[0]
+	if m["reason"] != "SALE" || m["delta"] != float64(-2) || m["reference_id"] != "s1" {
+		t.Fatalf("movement json: %v", m)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("missing Cache-Control: no-store")
 	}
 }

@@ -85,6 +85,9 @@ type saleView struct {
 	Items          []saleItemView `json:"items"`
 	Subtotal       float64        `json:"subtotal"`
 	DiscountAmount float64        `json:"discount_amount"`
+	TaxMode        string         `json:"tax_mode"`
+	TaxRatePercent float64        `json:"tax_rate_percent"`
+	TaxAmount      float64        `json:"tax_amount"`
 	Total          float64        `json:"total"`
 	Status         string         `json:"status"`
 	Notes          string         `json:"notes"`
@@ -108,6 +111,7 @@ func toResponse(s *domain.Sale, items []domain.SaleItem, r *domain.Receipt) sale
 		ID: s.ID.String(), StoreID: s.StoreID.String(), CashierID: s.CashierID.String(),
 		Items:    make([]saleItemView, 0, len(items)),
 		Subtotal: s.Subtotal, DiscountAmount: s.DiscountAmount, Total: s.Total,
+		TaxMode: string(s.TaxMode), TaxRatePercent: s.TaxRatePercent, TaxAmount: s.TaxAmount,
 		Status: s.Status, Notes: s.Notes, CompletedAt: s.CompletedAt,
 	}
 	if s.CustomerID != nil {

@@ -4,14 +4,13 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	"golang.org/x/crypto/bcrypt"
 	"uuid"
 
-	"github.com/Briyantama/POS-Stery/services/auth/application"
 	"github.com/Briyantama/POS-Stery/services/auth/application/commands"
 	"github.com/Briyantama/POS-Stery/services/auth/domain"
+	"github.com/Briyantama/stery-kit/go/session"
 )
 
 // ---- stubs ----
@@ -49,17 +48,18 @@ func (s *stubStoreRepo) ListByTenant(_ context.Context, _ domain.TenantID) ([]*d
 	return nil, nil
 }
 
-type stubSigner struct{ issued string }
-
-func (s *stubSigner) Issue(claims application.TokenClaims) (string, time.Time, error) {
-	s.issued = "tok:" + claims.Role
-	return s.issued, time.Now().Add(time.Hour), nil
+type stubSessions struct {
+	created []session.Data
+	err     error
 }
 
-func (s *stubSigner) Verify(_ string) (*application.TokenClaims, error) {
-	return &application.TokenClaims{JTI: uuid.NewV4().String()}, nil
+func (s *stubSessions) Create(_ context.Context, d session.Data) (string, error) {
+	if s.err != nil {
+		return "", s.err
+	}
+	s.created = append(s.created, d)
+	return "opaque-token", nil
 }
-func (s *stubSigner) Blacklist(_ context.Context, _ string, _ time.Time) error { return nil }
 
 // ---- helpers ----
 
@@ -98,15 +98,14 @@ func cashierUser(t *testing.T, storeID uuid.UUID) *domain.User {
 	}
 }
 
-// newLoginHandler constructs a LoginHandler with a no-op refresh token repo.
-func newLoginHandler(users domain.UserRepository, stores domain.StoreRepository, signer application.TokenSigner) *commands.LoginHandler {
-	return commands.NewLoginHandler(users, stores, signer, newStubRefreshTokenRepo())
+func newLoginHandler(users domain.UserRepository, stores domain.StoreRepository, sessions commands.SessionIssuer) *commands.LoginHandler {
+	return commands.NewLoginHandler(users, stores, sessions)
 }
 
 // ---- tests ----
 
 func TestLoginHandler_EmptyCredentials(t *testing.T) {
-	h := newLoginHandler(&stubUserRepo{}, &stubStoreRepo{}, &stubSigner{})
+	h := newLoginHandler(&stubUserRepo{}, &stubStoreRepo{}, &stubSessions{})
 
 	_, err := h.Handle(context.Background(), commands.LoginCommand{
 		TenantID: validTenant(),
@@ -119,7 +118,7 @@ func TestLoginHandler_EmptyCredentials(t *testing.T) {
 }
 
 func TestLoginHandler_InvalidTenantID(t *testing.T) {
-	h := newLoginHandler(&stubUserRepo{}, &stubStoreRepo{}, &stubSigner{})
+	h := newLoginHandler(&stubUserRepo{}, &stubStoreRepo{}, &stubSessions{})
 
 	_, err := h.Handle(context.Background(), commands.LoginCommand{
 		TenantID: "not-a-uuid",
@@ -135,7 +134,7 @@ func TestLoginHandler_UserNotFound(t *testing.T) {
 	h := newLoginHandler(
 		&stubUserRepo{err: domain.ErrNotFound},
 		&stubStoreRepo{},
-		&stubSigner{},
+		&stubSessions{},
 	)
 
 	_, err := h.Handle(context.Background(), commands.LoginCommand{
@@ -153,7 +152,7 @@ func TestLoginHandler_RepoInfraError(t *testing.T) {
 	h := newLoginHandler(
 		&stubUserRepo{err: dbErr},
 		&stubStoreRepo{},
-		&stubSigner{},
+		&stubSessions{},
 	)
 
 	_, err := h.Handle(context.Background(), commands.LoginCommand{
@@ -171,7 +170,7 @@ func TestLoginHandler_RepoInfraError(t *testing.T) {
 
 func TestLoginHandler_WrongPassword(t *testing.T) {
 	user := adminUser(t)
-	h := newLoginHandler(&stubUserRepo{user: user}, &stubStoreRepo{}, &stubSigner{})
+	h := newLoginHandler(&stubUserRepo{user: user}, &stubStoreRepo{}, &stubSessions{})
 
 	_, err := h.Handle(context.Background(), commands.LoginCommand{
 		TenantID: validTenant(),
@@ -186,7 +185,7 @@ func TestLoginHandler_WrongPassword(t *testing.T) {
 func TestLoginHandler_InactiveUser(t *testing.T) {
 	user := adminUser(t)
 	user.IsActive = false
-	h := newLoginHandler(&stubUserRepo{user: user}, &stubStoreRepo{}, &stubSigner{})
+	h := newLoginHandler(&stubUserRepo{user: user}, &stubStoreRepo{}, &stubSessions{})
 
 	_, err := h.Handle(context.Background(), commands.LoginCommand{
 		TenantID: validTenant(),
@@ -201,7 +200,7 @@ func TestLoginHandler_InactiveUser(t *testing.T) {
 func TestLoginHandler_CashierMissingStoreID(t *testing.T) {
 	storeID := uuid.NewV7()
 	user := cashierUser(t, storeID)
-	h := newLoginHandler(&stubUserRepo{user: user}, &stubStoreRepo{}, &stubSigner{})
+	h := newLoginHandler(&stubUserRepo{user: user}, &stubStoreRepo{}, &stubSessions{})
 
 	_, err := h.Handle(context.Background(), commands.LoginCommand{
 		TenantID: validTenant(),
@@ -217,7 +216,7 @@ func TestLoginHandler_CashierMissingStoreID(t *testing.T) {
 func TestLoginHandler_CashierWrongStore(t *testing.T) {
 	storeID := uuid.NewV7()
 	user := cashierUser(t, storeID)
-	h := newLoginHandler(&stubUserRepo{user: user}, &stubStoreRepo{}, &stubSigner{})
+	h := newLoginHandler(&stubUserRepo{user: user}, &stubStoreRepo{}, &stubSessions{})
 
 	_, err := h.Handle(context.Background(), commands.LoginCommand{
 		TenantID: validTenant(),
@@ -233,7 +232,7 @@ func TestLoginHandler_CashierWrongStore(t *testing.T) {
 func TestLoginHandler_CashierWithoutAssignedStoreRejected(t *testing.T) {
 	user := cashierUser(t, uuid.NewV7())
 	user.Roles[0].StoreID = nil // role carries no store
-	h := newLoginHandler(&stubUserRepo{user: user}, &stubStoreRepo{}, &stubSigner{})
+	h := newLoginHandler(&stubUserRepo{user: user}, &stubStoreRepo{}, &stubSessions{})
 
 	_, err := h.Handle(context.Background(), commands.LoginCommand{
 		TenantID: validTenant(),
@@ -248,7 +247,7 @@ func TestLoginHandler_CashierWithoutAssignedStoreRejected(t *testing.T) {
 
 func TestLoginHandler_AdminSuccess(t *testing.T) {
 	user := adminUser(t)
-	signer := &stubSigner{}
+	signer := &stubSessions{}
 	h := newLoginHandler(&stubUserRepo{user: user}, &stubStoreRepo{}, signer)
 
 	res, err := h.Handle(context.Background(), commands.LoginCommand{
@@ -259,24 +258,21 @@ func TestLoginHandler_AdminSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if res.Claims.Role != "admin" {
-		t.Errorf("want role=admin, got %q", res.Claims.Role)
+	if res.Identity.Role != "admin" {
+		t.Errorf("want role=admin, got %q", res.Identity.Role)
 	}
-	if res.Claims.StoreID != "" {
-		t.Errorf("admin token must not carry store_id, got %q", res.Claims.StoreID)
+	if res.Identity.StoreID != "" {
+		t.Errorf("admin token must not carry store_id, got %q", res.Identity.StoreID)
 	}
-	if res.AccessToken == "" {
-		t.Error("expected non-empty access token")
-	}
-	if res.RefreshToken == "" {
-		t.Error("expected non-empty refresh token")
+	if res.SessionToken != "opaque-token" || len(signer.created) != 1 || signer.created[0].Roles[0] != "admin" {
+		t.Errorf("session not created from the login: token=%q created=%+v", res.SessionToken, signer.created)
 	}
 }
 
 func TestLoginHandler_CashierSuccess(t *testing.T) {
 	storeID := uuid.NewV7()
 	user := cashierUser(t, storeID)
-	signer := &stubSigner{}
+	signer := &stubSessions{}
 	h := newLoginHandler(&stubUserRepo{user: user}, &stubStoreRepo{}, signer)
 
 	res, err := h.Handle(context.Background(), commands.LoginCommand{
@@ -288,14 +284,14 @@ func TestLoginHandler_CashierSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if res.Claims.Role != "cashier" {
-		t.Errorf("want role=cashier, got %q", res.Claims.Role)
+	if res.Identity.Role != "cashier" {
+		t.Errorf("want role=cashier, got %q", res.Identity.Role)
 	}
-	if res.Claims.StoreID != storeID.String() {
-		t.Errorf("want store_id=%s, got %q", storeID, res.Claims.StoreID)
+	if res.Identity.StoreID != storeID.String() {
+		t.Errorf("want store_id=%s, got %q", storeID, res.Identity.StoreID)
 	}
-	if res.RefreshToken == "" {
-		t.Error("expected non-empty refresh token on cashier login")
+	if len(signer.created) != 1 || signer.created[0].StoreID != storeID.String() {
+		t.Errorf("cashier session must carry the store: %+v", signer.created)
 	}
 }
 
@@ -304,7 +300,7 @@ func TestLoginHandler_CashierSuccess(t *testing.T) {
 func TestLoginHandler_PublicLoginResolvesTenant(t *testing.T) {
 	user := adminUser(t)
 	repo := &stubUserRepo{user: user, resolvedTenant: user.TenantID}
-	h := newLoginHandler(repo, &stubStoreRepo{}, &stubSigner{})
+	h := newLoginHandler(repo, &stubStoreRepo{}, &stubSessions{})
 
 	res, err := h.Handle(context.Background(), commands.LoginCommand{
 		// No TenantID — exercises the public-login resolution path.
@@ -314,8 +310,8 @@ func TestLoginHandler_PublicLoginResolvesTenant(t *testing.T) {
 	if err != nil {
 		t.Fatalf("public login should succeed via email tenant resolution, got %v", err)
 	}
-	if res.Claims.Role != "admin" {
-		t.Errorf("want role=admin, got %q", res.Claims.Role)
+	if res.Identity.Role != "admin" {
+		t.Errorf("want role=admin, got %q", res.Identity.Role)
 	}
 }
 
@@ -323,7 +319,7 @@ func TestLoginHandler_PublicLoginResolvesTenant(t *testing.T) {
 // must fail closed as invalid credentials, never leaking enumeration signal.
 func TestLoginHandler_PublicLoginUnknownEmail(t *testing.T) {
 	repo := &stubUserRepo{resolveErr: domain.ErrNotFound}
-	h := newLoginHandler(repo, &stubStoreRepo{}, &stubSigner{})
+	h := newLoginHandler(repo, &stubStoreRepo{}, &stubSessions{})
 
 	_, err := h.Handle(context.Background(), commands.LoginCommand{
 		Email:    "ghost@example.com",

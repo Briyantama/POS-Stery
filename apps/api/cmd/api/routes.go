@@ -1,22 +1,18 @@
 package main
 
 import (
-	"fmt"
 	"net/http"
-	"os"
 	"time"
 
-	"github.com/Briyantama/stery-kit/go/authn"
 	"github.com/Briyantama/stery-kit/go/events"
 	"github.com/Briyantama/stery-kit/go/health"
 	"github.com/Briyantama/stery-kit/go/ratelimit"
-	"github.com/golang-jwt/jwt/v5"
+	"github.com/Briyantama/stery-kit/go/session"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Briyantama/POS-Stery/internal/config"
 	"github.com/Briyantama/POS-Stery/services/auth"
-	"github.com/Briyantama/POS-Stery/services/auth/infrastructure/redisstore"
 	"github.com/Briyantama/POS-Stery/services/customer"
 	"github.com/Briyantama/POS-Stery/services/inventory"
 	"github.com/Briyantama/POS-Stery/services/product"
@@ -31,15 +27,8 @@ type registrar = interface{ Register(*http.ServeMux) }
 // build constructs every service's HTTP handler. Sales and supplier book stock through inventory's
 // use case in-process.
 func build(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client) ([]registrar, error) {
-	pemBytes, err := os.ReadFile(cfg.JWTPublicKeyPath)
-	if err != nil {
-		return nil, fmt.Errorf("read jwt public key: %w", err)
-	}
-	pub, err := jwt.ParseRSAPublicKeyFromPEM(pemBytes)
-	if err != nil {
-		return nil, fmt.Errorf("parse jwt public key: %w", err)
-	}
-	verifier := authn.NewRSAVerifier(pub, authn.RedisRevocation(rdb, redisstore.BlacklistPrefix))
+	// One session store backs both the auth service and every route's authn.Authenticate.
+	verifier := session.NewStore(rdb, auth.SessionKeyPrefix, cfg.SessionIdleTTL, cfg.SessionMaxAge)
 	publisher := events.NewPublisher(rdb, eventStream)
 
 	authDeps := auth.Deps{
@@ -48,7 +37,6 @@ func build(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client) ([]registra
 	}
 	requireStore := auth.RequireStore(authDeps)
 	invDeps := inventory.Deps{Pool: pool, Events: publisher, Verifier: verifier, RequireStore: requireStore}
-	stock := inventory.NewUpdateStockHandler(invDeps)
 
 	var handlers []registrar
 	for _, b := range []func() (registrar, error){
@@ -56,7 +44,7 @@ func build(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client) ([]registra
 		func() (registrar, error) { return product.Build(product.Deps{Pool: pool, Verifier: verifier}) },
 		func() (registrar, error) { return inventory.Build(invDeps) },
 		func() (registrar, error) {
-			return sales.Build(sales.Deps{Pool: pool, Events: publisher, Verifier: verifier, RequireStore: requireStore, Stock: stock})
+			return sales.Build(sales.Deps{Pool: pool, Verifier: verifier, RequireStore: requireStore})
 		},
 		func() (registrar, error) {
 			return supplier.Build(supplier.Deps{Pool: pool, Events: publisher, Verifier: verifier, RequireStore: requireStore})

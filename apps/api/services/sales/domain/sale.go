@@ -16,6 +16,9 @@ type Sale struct {
 	Items          []SaleItem
 	Subtotal       float64
 	DiscountAmount float64
+	TaxMode        TaxMode // tenant PPN setting at sale time
+	TaxRatePercent float64
+	TaxAmount      float64 // PPN included in (INCLUSIVE) or added to (EXCLUSIVE) Total
 	Total          float64
 	Status         string
 	Notes          string

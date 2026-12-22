@@ -67,6 +67,9 @@ BEGIN
 END
 `$`$;
 
+-- Integration tests connect as pos_admin and run SET ROLE pos_app to exercise RLS (internal/testdb.AsApp).
+GRANT pos_app TO pos_admin;
+
 GRANT CONNECT ON DATABASE $PgDb TO pos_admin;
 GRANT CONNECT ON DATABASE $PgDb TO pos_app;
 GRANT CREATE   ON DATABASE $PgDb TO pos_admin;

@@ -233,6 +233,12 @@ func (r *PurchaseOrderRepository) ReceiveOrder(
 			if tag.RowsAffected() == 0 {
 				return fmt.Errorf("inventory item for product %s: %w", line.ProductID, domain.ErrNotFound)
 			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO inventory.stock_movements (tenant_id, store_id, product_id, delta, reason, ref_id)
+				VALUES ($1, $2, $3, $4, 'RECEIPT', $5)
+			`, tenantID, storeID, line.ProductID, int64(line.Quantity), orderID.String()); err != nil {
+				return fmt.Errorf("record stock movement for product %s: %w", line.ProductID, err)
+			}
 			applied = append(applied, line)
 		}
 
